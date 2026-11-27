@@ -237,6 +237,7 @@ def test_pipeline_budget_halt_saves_checkpoints_and_resume_skips_completed_quest
     assert summary2.succeeded_count == 4
     assert summary2.failed_count == 0
     assert summary2.pending_count == 0
+    assert summary2.calls_used == 6
     assert summary2.submission_result is not None
     assert summary2.submission_result.exported_count == 4
     assert transport.count_calls(ModelRole.VISION_EXTRACT) == 2
@@ -244,6 +245,118 @@ def test_pipeline_budget_halt_saves_checkpoints_and_resume_skips_completed_quest
     text_qids = [r.question_id for r in transport.requests if r.model_role == ModelRole.TEXT_REASON]
     assert text_qids == ["001", "002", "003", "004"]
     transport.assert_no_filename_leak(forbidden)
+
+
+def test_pipeline_resume_enforces_cumulative_run_budget(tmp_path: Path) -> None:
+    _, base_cfg, _ = _build_resilience_dataset(tmp_path, num_questions=4)
+    cfg_part1 = base_cfg.model_copy(update={"max_concurrency": 1, "max_calls": 4})
+    transport = FakeModelTransport(
+        role_responses={ModelRole.VISION_EXTRACT: _stage1_json()},
+        question_responses={"001": "11", "002": "22", "003": "33", "004": "44"},
+    )
+    summary1 = run_pipeline(cfg_part1, transport, run_id="cum_budget", export=False)
+    assert summary1.status == RunStatus.BUDGET_EXCEEDED
+    assert summary1.calls_used == 4
+
+    # Resuming with same max_calls=4 must NOT allow 4 more calls.
+    summary_same_cap = run_pipeline(
+        cfg_part1, transport, run_id="cum_budget", resume=True, export=False
+    )
+    assert summary_same_cap.status == RunStatus.BUDGET_EXCEEDED
+    assert summary_same_cap.calls_used == 4
+    assert transport.count_calls() == 4
+
+    # Raising max_calls=6 allows the remaining 2 calls and completes with cumulative calls_used=6.
+    cfg_part2 = base_cfg.model_copy(update={"max_concurrency": 1, "max_calls": 6})
+    summary2 = run_pipeline(cfg_part2, transport, run_id="cum_budget", resume=True, export=True)
+    assert summary2.status == RunStatus.COMPLETED
+    assert summary2.calls_used == 6
+    assert transport.count_calls() == 6
+
+
+def test_pipeline_keyboard_interrupt_drains_inflight_and_resumes_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, base_cfg, _ = _build_resilience_dataset(tmp_path, num_questions=4)
+    cfg = base_cfg.model_copy(update={"max_concurrency": 2})
+
+    entered_lock = threading.Lock()
+    first_completed = threading.Event()
+    interrupt_gate = threading.Event()
+
+    def _interrupt_handler(req: TransportRequest) -> TransportResponse:
+        if req.model_role == ModelRole.VISION_EXTRACT:
+            return TransportResponse(content=_stage1_json(), prompt_tokens=40, completion_tokens=20)
+        if req.question_id == "001":
+            first_completed.set()
+            return TransportResponse(content="101", prompt_tokens=30, completion_tokens=10)
+        if req.question_id == "002":
+            first_completed.wait(timeout=2.0)
+            interrupt_gate.wait(timeout=2.0)
+            return TransportResponse(content="202", prompt_tokens=30, completion_tokens=10)
+        return TransportResponse(content="999", prompt_tokens=30, completion_tokens=10)
+
+    # Simulate KeyboardInterrupt in wait() once 001 completes while 002 is in-flight
+    import concurrent.futures as cf
+
+    orig_wait = cf.wait
+    tripped = False
+
+    def _interrupting_wait(fs: object, *args: object, **kwargs: object) -> object:
+        nonlocal tripped
+        with entered_lock:
+            if not tripped and first_completed.is_set():
+                tripped = True
+                interrupt_gate.set()
+                raise KeyboardInterrupt()
+        return orig_wait(fs, *args, **kwargs)  # type: ignore[arg-type]
+
+    transport = FakeModelTransport(handler=_interrupt_handler)
+    monkeypatch.setattr("tianchi_table_recognition.pipeline.wait", _interrupting_wait)
+    summary1 = run_pipeline(cfg, transport, run_id="kb_int_run", export=False)
+
+    assert summary1.status == RunStatus.INTERRUPTED
+    # Both 001 and in-flight 002 should be drained and checkpointed; 003/004 never started
+    assert summary1.succeeded_count >= 1
+    assert summary1.pending_count >= 1
+
+    transport2 = FakeModelTransport(
+        role_responses={ModelRole.VISION_EXTRACT: _stage1_json()},
+        question_responses={"001": "999", "002": "999", "003": "303", "004": "404"},
+    )
+    summary2 = run_pipeline(cfg, transport2, run_id="kb_int_run", resume=True, export=True)
+    assert summary2.status == RunStatus.COMPLETED
+    assert summary2.skipped_count == summary1.succeeded_count
+    assert summary2.succeeded_count == 4
+    assert transport2.count_calls(ModelRole.TEXT_REASON) == 4 - summary1.succeeded_count
+
+
+def test_pipeline_fresh_run_with_existing_run_id_clears_stale_results(tmp_path: Path) -> None:
+    _, cfg, _ = _build_resilience_dataset(tmp_path, num_questions=2)
+    t1 = FakeModelTransport(
+        role_responses={ModelRole.VISION_EXTRACT: _stage1_json()},
+        question_responses={"001": "11", "002": "22"},
+    )
+    s1 = run_pipeline(cfg, t1, run_id="reused_id", export=False)
+    assert s1.succeeded_count == 2
+
+    t2 = FakeModelTransport(
+        role_responses={ModelRole.VISION_EXTRACT: _stage1_json()},
+        question_responses={"001": "88", "002": "99"},
+    )
+    s2 = run_pipeline(
+        cfg.model_copy(update={"max_concurrency": 1, "max_calls": 1}),
+        t2,
+        run_id="reused_id",
+        resume=False,
+        export=False,
+    )
+    assert s2.status == RunStatus.BUDGET_EXCEEDED
+    assert s2.succeeded_count == 1
+    results = RunStore(s2.run_dir).load_results()
+    assert results["001"].answer == "88"
+    assert "002" not in results
 
 
 def test_pipeline_budget_halt_on_max_cost_cny(tmp_path: Path) -> None:

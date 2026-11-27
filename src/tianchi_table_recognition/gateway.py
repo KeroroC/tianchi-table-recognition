@@ -36,6 +36,9 @@ ALLOWED_BAILIAN_HOSTS: frozenset[str] = frozenset(
 _QWEN_MODEL_PATTERN = re.compile(r"^qwen[a-z0-9._-]*$", re.IGNORECASE)
 
 
+BudgetReason = Literal["max_calls", "max_cost_cny"]
+
+
 class ComplianceError(ValueError):
     """Raised when an endpoint or model violates Alibaba Cloud Bailian / Qwen guardrails."""
 
@@ -46,7 +49,7 @@ class BudgetExceededError(RuntimeError):
     def __init__(
         self,
         *,
-        reason: Literal["max_calls", "max_cost_cny"],
+        reason: BudgetReason,
         calls_used: int,
         max_calls: int | None,
         cost_cny_used: float,
@@ -256,6 +259,8 @@ class ModelGateway:
         retry_max_delay_seconds: float | None = None,
         max_cost_cny: float | None = None,
         max_calls: int | None = None,
+        initial_calls_used: int = 0,
+        initial_cost_cny_used: float = 0.0,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._config = config
@@ -293,6 +298,12 @@ class ModelGateway:
             raise ValueError(f"max_calls must be >= 0, got {resolved_max_calls}")
         if resolved_max_cost is not None and resolved_max_cost < 0.0:
             raise ValueError(f"max_cost_cny must be >= 0.0, got {resolved_max_cost}")
+        if initial_calls_used < 0:
+            raise ValueError(f"initial_calls_used must be >= 0, got {initial_calls_used}")
+        if initial_cost_cny_used < 0.0:
+            raise ValueError(
+                f"initial_cost_cny_used must be >= 0.0, got {initial_cost_cny_used}"
+            )
 
         self._max_concurrency = resolved_concurrency
         self._max_retries = resolved_retries
@@ -303,8 +314,8 @@ class ModelGateway:
         self._sleep = sleep_fn
         self._semaphore = threading.BoundedSemaphore(self._max_concurrency)
         self._state_lock = threading.Lock()
-        self._calls_used = 0
-        self._cost_cny_used = 0.0
+        self._calls_used = initial_calls_used
+        self._cost_cny_used = round(initial_cost_cny_used, 8)
         self._budget_exceeded: BudgetExceededError | None = None
         self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
 

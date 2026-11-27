@@ -15,6 +15,7 @@ from tianchi_table_recognition.config import AppConfig
 from tianchi_table_recognition.dataset import load_dataset, load_submission_template
 from tianchi_table_recognition.gateway import (
     BudgetExceededError,
+    BudgetReason,
     ComplianceError,
     ModelGateway,
     ModelTransport,
@@ -61,7 +62,7 @@ class RunSummary(BaseModel):
     warnings_count: int
     calls_used: int = 0
     cost_cny_used: float = 0.0
-    budget_exceeded_reason: str | None = None
+    budget_exceeded_reason: BudgetReason | None = None
     submission_result: SubmissionExportResult | None = None
 
 
@@ -88,6 +89,39 @@ def _generate_run_id() -> str:
     return f"run_{stamp}_{uuid.uuid4().hex[:6]}"
 
 
+def _drain_pending_futures[ItemT, ResultT](
+    pending: dict[Future[ResultT], ItemT],
+    *,
+    on_result: Callable[[ItemT, ResultT], None],
+    on_error: Callable[[ItemT, Exception], None],
+) -> tuple[ComplianceError | None, BudgetExceededError | None]:
+    """Cancel unstarted futures, wait for running ones, and drain finished results."""
+    for fut in list(pending):
+        fut.cancel()
+    if pending:
+        wait(pending)
+
+    compliance_err: ComplianceError | None = None
+    budget_err: BudgetExceededError | None = None
+    for fut, item in list(pending.items()):
+        if fut.cancelled():
+            continue
+        try:
+            res = fut.result()
+        except ComplianceError as exc:
+            if compliance_err is None:
+                compliance_err = exc
+        except BudgetExceededError as exc:
+            if budget_err is None:
+                budget_err = exc
+        except Exception as exc:
+            on_error(item, exc)
+        else:
+            on_result(item, res)
+    pending.clear()
+    return compliance_err, budget_err
+
+
 def _run_bounded[ItemT, ResultT](
     items: Sequence[ItemT],
     worker: Callable[[ItemT], ResultT],
@@ -107,10 +141,10 @@ def _run_bounded[ItemT, ResultT](
                 break
             try:
                 res = worker(item)
-            except (ComplianceError, KeyboardInterrupt) as exc:
-                if isinstance(exc, KeyboardInterrupt):
-                    interrupted = True
-                    break
+            except KeyboardInterrupt:
+                interrupted = True
+                break
+            except ComplianceError:
                 raise
             except BudgetExceededError as exc:
                 budget_error = exc
@@ -145,11 +179,13 @@ def _run_bounded[ItemT, ResultT](
                 done, _ = wait(pending, return_when=FIRST_COMPLETED)
             except KeyboardInterrupt:
                 interrupted = True
-                for fut in list(pending):
-                    fut.cancel()
-                if pending:
-                    wait(pending)
-                pending.clear()
+                drain_comp, drain_budget = _drain_pending_futures(
+                    pending, on_result=on_result, on_error=on_error
+                )
+                if drain_comp is not None:
+                    raise drain_comp from None
+                if budget_error is None:
+                    budget_error = drain_budget
                 break
 
             for fut in done:
@@ -168,10 +204,7 @@ def _run_bounded[ItemT, ResultT](
                     on_result(item, res)
 
             if compliance_err is not None:
-                for fut in list(pending):
-                    fut.cancel()
-                if pending:
-                    wait(pending)
+                _drain_pending_futures(pending, on_result=on_result, on_error=on_error)
                 raise compliance_err
 
             if not (stop_predicate() or budget_error is not None or interrupted):
@@ -179,6 +212,59 @@ def _run_bounded[ItemT, ResultT](
                     pass
 
     return budget_error, interrupted
+
+
+def _record_failed_question(
+    *,
+    question: Question,
+    error: str,
+    results_by_id: dict[str, QuestionResult],
+    store: RunStore,
+) -> None:
+    failed_res = QuestionResult(
+        question_id=question.id,
+        document_key=question.document_key,
+        question_type=question.question_type,
+        answer_format=question.answer_format,
+        status="failed",
+        error=error,
+    )
+    results_by_id[question.id] = failed_res
+    store.record_result(failed_res)
+
+
+def _build_summary(
+    *,
+    run_id: str,
+    run_dir: Path,
+    status: RunStatus,
+    stage: RunStage,
+    total_questions: int,
+    succeeded_count: int,
+    failed_count: int,
+    skipped_count: int,
+    pending_count: int,
+    warnings_count: int,
+    gateway: ModelGateway,
+    budget_error: BudgetExceededError | None,
+    submission_result: SubmissionExportResult | None = None,
+) -> RunSummary:
+    return RunSummary(
+        run_id=run_id,
+        run_dir=run_dir,
+        status=status,
+        stage=stage,
+        total_questions=total_questions,
+        succeeded_count=succeeded_count,
+        failed_count=failed_count,
+        skipped_count=skipped_count,
+        pending_count=pending_count,
+        warnings_count=warnings_count,
+        calls_used=gateway.calls_used,
+        cost_cny_used=gateway.cost_cny_used,
+        budget_exceeded_reason=budget_error.reason if budget_error else None,
+        submission_result=submission_result,
+    )
 
 
 def _finalize_run_state(
@@ -256,6 +342,8 @@ def run_pipeline(
 
     existing_meta: dict[str, Any] | None = None
     results_by_id: dict[str, QuestionResult] = {}
+    prior_calls_used = 0
+    prior_cost_cny_used = 0.0
     if resume:
         if not store.exists():
             raise FileNotFoundError(f"Cannot resume missing Run directory: {run_dir}")
@@ -263,9 +351,10 @@ def run_pipeline(
         if selected_ids is None and existing_meta and existing_meta.get("selected_ids"):
             selected_ids = list(existing_meta["selected_ids"])
         results_by_id = store.load_results()
+        prior_calls_used, prior_cost_cny_used = store.load_prior_usage(existing_meta)
     else:
         run_dir.mkdir(parents=True, exist_ok=True)
-        store.reset_checkpoints()
+        store.reset_for_fresh_run()
 
     loaded = load_dataset(
         config.questions_path,
@@ -295,6 +384,8 @@ def run_pipeline(
         "selected_ids": list(selected_ids) if selected_ids else None,
         "question_count": len(loaded.questions),
         "resumed_skipped_count": skipped_count,
+        "calls_used": prior_calls_used,
+        "cost_cny_used": prior_cost_cny_used,
         "budget": {
             "max_concurrency": config.max_concurrency,
             "max_retries": config.max_retries,
@@ -318,6 +409,8 @@ def run_pipeline(
         transport=transport,
         run_id=active_run_id,
         ledger_path=store.ledger_path,
+        initial_calls_used=prior_calls_used,
+        initial_cost_cny_used=prior_cost_cny_used,
     )
     cache_dir = config.work_dir / "cache"
     cache = PageArtifactCache(cache_dir)
@@ -393,7 +486,7 @@ def run_pipeline(
             status=halt_status,
             budget_error=budget_error,
         )
-        return RunSummary(
+        return _build_summary(
             run_id=active_run_id,
             run_dir=run_dir,
             status=halt_status,
@@ -404,10 +497,8 @@ def run_pipeline(
             skipped_count=skipped_count,
             pending_count=pending_count,
             warnings_count=len(loaded.warnings),
-            calls_used=gateway.calls_used,
-            cost_cny_used=gateway.cost_cny_used,
-            budget_exceeded_reason=budget_error.reason if budget_error else None,
-            submission_result=None,
+            gateway=gateway,
+            budget_error=budget_error,
         )
 
     if stage == RunStage.STAGE1:
@@ -416,7 +507,7 @@ def run_pipeline(
         run_meta["calls_used"] = gateway.calls_used
         run_meta["cost_cny_used"] = gateway.cost_cny_used
         store.save_meta(run_meta)
-        return RunSummary(
+        return _build_summary(
             run_id=active_run_id,
             run_dir=run_dir,
             status=RunStatus.STAGE1_COMPLETED,
@@ -427,24 +518,19 @@ def run_pipeline(
             skipped_count=0,
             pending_count=len(loaded.questions),
             warnings_count=len(loaded.warnings),
-            calls_used=gateway.calls_used,
-            cost_cny_used=gateway.cost_cny_used,
-            submission_result=None,
+            gateway=gateway,
+            budget_error=None,
         )
 
     stage2_candidates: list[Question] = []
     for question in pending_questions:
         if question.document_key not in extractions_by_doc:
-            failed_res = QuestionResult(
-                question_id=question.id,
-                document_key=question.document_key,
-                question_type=question.question_type,
-                answer_format=question.answer_format,
-                status="failed",
+            _record_failed_question(
+                question=question,
                 error=stage1_errors.get(question.document_key, "Stage 1 extraction missing"),
+                results_by_id=results_by_id,
+                store=store,
             )
-            results_by_id[question.id] = failed_res
-            store.record_result(failed_res)
         else:
             stage2_candidates.append(question)
 
@@ -461,16 +547,12 @@ def run_pipeline(
         store.record_result(res)
 
     def _on_stage2_err(question: Question, exc: Exception) -> None:
-        failed_res = QuestionResult(
-            question_id=question.id,
-            document_key=question.document_key,
-            question_type=question.question_type,
-            answer_format=question.answer_format,
-            status="failed",
+        _record_failed_question(
+            question=question,
             error=str(exc),
+            results_by_id=results_by_id,
+            store=store,
         )
-        results_by_id[question.id] = failed_res
-        store.record_result(failed_res)
 
     budget_error, interrupted = _run_bounded(
         stage2_candidates,
@@ -510,7 +592,7 @@ def run_pipeline(
             output_path=output_path,
         )
 
-    return RunSummary(
+    return _build_summary(
         run_id=active_run_id,
         run_dir=run_dir,
         status=final_status,
@@ -521,9 +603,8 @@ def run_pipeline(
         skipped_count=skipped_count,
         pending_count=pending_count,
         warnings_count=len(loaded.warnings),
-        calls_used=gateway.calls_used,
-        cost_cny_used=gateway.cost_cny_used,
-        budget_exceeded_reason=budget_error.reason if budget_error else None,
+        gateway=gateway,
+        budget_error=budget_error,
         submission_result=submission_result,
     )
 

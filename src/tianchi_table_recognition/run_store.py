@@ -87,10 +87,36 @@ class RunStore:
                 json.dumps(dict(meta), ensure_ascii=False, indent=2),
             )
 
-    def reset_checkpoints(self) -> None:
-        """Remove stale checkpoint files before starting a fresh non-resume Run."""
+    def reset_for_fresh_run(self) -> None:
+        """Remove stale Run state files before starting a fresh non-resume Run."""
         with self._lock:
             self.checkpoints_path.unlink(missing_ok=True)
+            self.results_path.unlink(missing_ok=True)
+            self.ledger_path.unlink(missing_ok=True)
+
+    def load_prior_usage(self, meta: Mapping[str, Any] | None = None) -> tuple[int, float]:
+        """Recover cumulative calls_used and cost_cny_used from ledger or run_meta."""
+        with self._lock:
+            if self.ledger_path.is_file():
+                calls = 0
+                cost_cny = 0.0
+                for raw_line in self.ledger_path.read_text(encoding="utf-8").splitlines():
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        entry = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(entry, dict):
+                        calls += 1
+                        cost_cny += float(entry.get("estimated_cost_cny") or 0.0)
+                return calls, round(cost_cny, 8)
+            if meta is not None:
+                return int(meta.get("calls_used") or 0), round(
+                    float(meta.get("cost_cny_used") or 0.0), 8
+                )
+            return 0, 0.0
 
     def record_result(self, result: QuestionResult) -> None:
         """Atomically append and fsync a single QuestionResult checkpoint line."""
