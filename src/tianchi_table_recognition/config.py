@@ -40,6 +40,12 @@ class CLIOverrides(BaseModel):
     text_reason_model: str | None = None
     pdf_render_dpi: int | None = None
     pdf_triage_page_threshold: int | None = None
+    max_concurrency: int | None = None
+    max_retries: int | None = None
+    retry_base_delay_seconds: float | None = None
+    retry_max_delay_seconds: float | None = None
+    max_cost_cny: float | None = None
+    max_calls: int | None = None
 
 
 class AppConfig(BaseModel):
@@ -59,6 +65,12 @@ class AppConfig(BaseModel):
     pdf_render_dpi: int = Field(default=300, ge=72)
     pdf_triage_page_threshold: int = Field(default=8, ge=1)
     pdf_triage_thumbnail_dpi: int = Field(default=72, ge=36)
+    max_concurrency: int = Field(default=4, ge=1)
+    max_retries: int = Field(default=3, ge=0)
+    retry_base_delay_seconds: float = Field(default=0.5, ge=0.0)
+    retry_max_delay_seconds: float = Field(default=16.0, ge=0.0)
+    max_cost_cny: float | None = Field(default=None, ge=0.0)
+    max_calls: int | None = Field(default=None, ge=0)
 
     def resolve_dataset_path(self, raw_path: Path) -> Path:
         """Resolve a relative dataset path against dataset_dir if configured."""
@@ -130,10 +142,22 @@ def _apply_env(
         "TTR_PDF_RENDER_DPI": "pdf_render_dpi",
         "TTR_PDF_TRIAGE_PAGE_THRESHOLD": "pdf_triage_page_threshold",
         "TTR_PDF_TRIAGE_THUMBNAIL_DPI": "pdf_triage_thumbnail_dpi",
+        "TTR_MAX_CONCURRENCY": "max_concurrency",
+        "TTR_MAX_RETRIES": "max_retries",
+        "TTR_MAX_CALLS": "max_calls",
     }
     for env_key, target_key in int_keys.items():
         if raw := env_map.get(env_key):
             values[target_key] = int(raw)
+
+    float_keys = {
+        "TTR_RETRY_BASE_DELAY_SECONDS": "retry_base_delay_seconds",
+        "TTR_RETRY_MAX_DELAY_SECONDS": "retry_max_delay_seconds",
+        "TTR_MAX_COST_CNY": "max_cost_cny",
+    }
+    for env_key, target_key in float_keys.items():
+        if raw := env_map.get(env_key):
+            values[target_key] = float(raw)
 
 
 def _apply_cli(
@@ -150,6 +174,12 @@ def _apply_cli(
         ("documents_dir", cli.documents_dir),
         ("pdf_render_dpi", cli.pdf_render_dpi),
         ("pdf_triage_page_threshold", cli.pdf_triage_page_threshold),
+        ("max_concurrency", cli.max_concurrency),
+        ("max_retries", cli.max_retries),
+        ("retry_base_delay_seconds", cli.retry_base_delay_seconds),
+        ("retry_max_delay_seconds", cli.retry_max_delay_seconds),
+        ("max_cost_cny", cli.max_cost_cny),
+        ("max_calls", cli.max_calls),
     ]
     for target_key, val in cli_map:
         if val is not None:
@@ -182,6 +212,12 @@ def load_config(
         "pdf_render_dpi": raw.get("pdf_render_dpi", 300),
         "pdf_triage_page_threshold": raw.get("pdf_triage_page_threshold", 8),
         "pdf_triage_thumbnail_dpi": raw.get("pdf_triage_thumbnail_dpi", 72),
+        "max_concurrency": raw.get("max_concurrency", 4),
+        "max_retries": raw.get("max_retries", 3),
+        "retry_base_delay_seconds": raw.get("retry_base_delay_seconds", 0.5),
+        "retry_max_delay_seconds": raw.get("retry_max_delay_seconds", 16.0),
+        "max_cost_cny": raw.get("max_cost_cny"),
+        "max_calls": raw.get("max_calls"),
         "api_key": None,
     }
 
@@ -215,4 +251,10 @@ def load_config(
         pdf_render_dpi=int(values["pdf_render_dpi"]),
         pdf_triage_page_threshold=int(values["pdf_triage_page_threshold"]),
         pdf_triage_thumbnail_dpi=int(values["pdf_triage_thumbnail_dpi"]),
+        max_concurrency=int(values["max_concurrency"]),
+        max_retries=int(values["max_retries"]),
+        retry_base_delay_seconds=float(values["retry_base_delay_seconds"]),
+        retry_max_delay_seconds=float(values["retry_max_delay_seconds"]),
+        max_cost_cny=float(values["max_cost_cny"]) if values["max_cost_cny"] is not None else None,
+        max_calls=int(values["max_calls"]) if values["max_calls"] is not None else None,
     )

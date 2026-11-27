@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -10,8 +13,10 @@ import pytest
 from tests.fakes import FakeModelTransport
 from tianchi_table_recognition.config import CLIOverrides, load_config
 from tianchi_table_recognition.gateway import (
+    BudgetExceededError,
     ComplianceError,
     ModelGateway,
+    TransientTransportError,
     TransportRequest,
     TransportResponse,
 )
@@ -173,3 +178,325 @@ def test_fake_transport_detects_filename_leak_and_passes_when_clean() -> None:
     )
     with pytest.raises(AssertionError, match="secret_report.png"):
         transport.assert_no_filename_leak(["secret_report.png"])
+
+
+def test_gateway_enforces_concurrency_cap_and_thread_safe_ledger(tmp_path: Path) -> None:
+    cfg = load_config(env={"TTR_WORK_DIR": str(tmp_path / "work")})
+    in_flight = 0
+    peak_in_flight = 0
+    call_seq = 0
+    counter_lock = threading.Lock()
+    first_wave_barrier = threading.Barrier(2, timeout=2.0)
+
+    def _handler(req: TransportRequest) -> TransportResponse:
+        nonlocal in_flight, peak_in_flight, call_seq
+        with counter_lock:
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            my_seq = call_seq
+            call_seq += 1
+        try:
+            if my_seq < 2:
+                first_wave_barrier.wait()
+            time.sleep(0.02)
+            return TransportResponse(
+                content=f"ans:{req.question_id}",
+                prompt_tokens=10,
+                completion_tokens=5,
+                total_tokens=15,
+            )
+        finally:
+            with counter_lock:
+                in_flight -= 1
+
+    transport = FakeModelTransport(handler=_handler)
+    ledger = tmp_path / "runs" / "run_conc" / "audit_ledger.jsonl"
+    gw = ModelGateway(
+        config=cfg,
+        transport=transport,
+        run_id="run_conc",
+        ledger_path=ledger,
+        max_concurrency=2,
+    )
+
+    def _call(idx: int) -> str:
+        resp = gw.invoke(
+            model_role=ModelRole.TEXT_REASON,
+            system_prompt="sys",
+            user_prompt=f"doc_1 q{idx}",
+            stage="stage2_extract",
+            document_key="doc_1",
+            question_id=f"q{idx}",
+        )
+        return resp.content
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outputs = list(pool.map(_call, range(8)))
+
+    assert outputs == [f"ans:q{i}" for i in range(8)]
+    assert peak_in_flight == 2
+    assert transport.count_calls() == 8
+    entries = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 8
+    assert all(entry["status"] == "ok" for entry in entries)
+
+
+def test_gateway_retries_transient_errors_with_exponential_backoff(tmp_path: Path) -> None:
+    cfg = load_config(env={"TTR_WORK_DIR": str(tmp_path / "work")})
+    attempts = 0
+    sleeps: list[float] = []
+
+    def _handler(req: TransportRequest) -> TransportResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TransientTransportError("HTTP 429 rate limited", status_code=429)
+        if attempts == 2:
+            raise TimeoutError("transient read timeout")
+        return TransportResponse(
+            content="recovered",
+            prompt_tokens=30,
+            completion_tokens=10,
+            total_tokens=40,
+        )
+
+    transport = FakeModelTransport(handler=_handler)
+    ledger = tmp_path / "runs" / "run_retry" / "audit_ledger.jsonl"
+    gw = ModelGateway(
+        config=cfg,
+        transport=transport,
+        run_id="run_retry",
+        ledger_path=ledger,
+        max_retries=3,
+        retry_base_delay_seconds=0.5,
+        retry_max_delay_seconds=16.0,
+        sleep_fn=sleeps.append,
+    )
+
+    resp = gw.invoke(
+        model_role=ModelRole.TEXT_REASON,
+        system_prompt="sys",
+        user_prompt="doc_1 q1",
+        stage="stage2_extract",
+        document_key="doc_1",
+        question_id="q1",
+    )
+
+    assert resp.content == "recovered"
+    assert attempts == 3
+    assert sleeps == [0.5, 1.0]
+    entries = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+    assert [(e["status"], e["attempt"]) for e in entries] == [
+        ("error", 1),
+        ("error", 2),
+        ("ok", 3),
+    ]
+
+
+def test_gateway_exhausts_transient_retries_with_capped_delay(tmp_path: Path) -> None:
+    cfg = load_config(env={"TTR_WORK_DIR": str(tmp_path / "work")})
+    sleeps: list[float] = []
+
+    def _handler(req: TransportRequest) -> TransportResponse:
+        raise TransientTransportError("503 service unavailable", status_code=503)
+
+    transport = FakeModelTransport(handler=_handler)
+    ledger = tmp_path / "runs" / "run_exhaust" / "audit_ledger.jsonl"
+    gw = ModelGateway(
+        config=cfg,
+        transport=transport,
+        run_id="run_exhaust",
+        ledger_path=ledger,
+        max_retries=3,
+        retry_base_delay_seconds=1.0,
+        retry_max_delay_seconds=2.5,
+        sleep_fn=sleeps.append,
+    )
+
+    with pytest.raises(TransientTransportError, match="503"):
+        gw.invoke(
+            model_role=ModelRole.TEXT_REASON,
+            system_prompt="sys",
+            user_prompt="doc_1 q1",
+            stage="stage2_extract",
+            document_key="doc_1",
+            question_id="q1",
+        )
+
+    assert transport.count_calls() == 4
+    assert sleeps == [1.0, 2.0, 2.5]
+    entries = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 4
+    assert all(e["status"] == "error" for e in entries)
+
+
+def test_gateway_does_not_retry_non_transient_errors(tmp_path: Path) -> None:
+    cfg = load_config(env={"TTR_WORK_DIR": str(tmp_path / "work")})
+    sleeps: list[float] = []
+
+    class _ClientBadRequestError(RuntimeError):
+        status_code = 400
+
+    def _handler(req: TransportRequest) -> TransportResponse:
+        raise _ClientBadRequestError("invalid request payload")
+
+    transport = FakeModelTransport(handler=_handler)
+    gw = ModelGateway(
+        config=cfg,
+        transport=transport,
+        run_id="run_non_transient",
+        ledger_path=tmp_path / "runs" / "run_non_transient" / "audit.jsonl",
+        max_retries=3,
+        sleep_fn=sleeps.append,
+    )
+
+    with pytest.raises(_ClientBadRequestError):
+        gw.invoke(
+            model_role=ModelRole.TEXT_REASON,
+            system_prompt="sys",
+            user_prompt="doc_1 q1",
+            stage="stage2_extract",
+        )
+
+    assert transport.count_calls() == 1
+    assert sleeps == []
+
+
+def test_gateway_budget_max_calls_trips_under_concurrency_without_extra_calls(
+    tmp_path: Path,
+) -> None:
+    cfg = load_config(env={"TTR_WORK_DIR": str(tmp_path / "work")})
+
+    def _slow_handler(req: TransportRequest) -> TransportResponse:
+        time.sleep(0.01)
+        return TransportResponse(
+            content=f"ok:{req.question_id}",
+            prompt_tokens=100,
+            completion_tokens=50,
+            total_tokens=150,
+        )
+
+    transport = FakeModelTransport(handler=_slow_handler)
+    ledger = tmp_path / "runs" / "run_max_calls" / "audit.jsonl"
+    gw = ModelGateway(
+        config=cfg,
+        transport=transport,
+        run_id="run_max_calls",
+        ledger_path=ledger,
+        max_concurrency=4,
+        max_calls=3,
+    )
+
+    successes: list[str] = []
+    budget_errors: list[BudgetExceededError] = []
+    res_lock = threading.Lock()
+
+    def _worker(idx: int) -> None:
+        try:
+            resp = gw.invoke(
+                model_role=ModelRole.TEXT_REASON,
+                system_prompt="sys",
+                user_prompt=f"doc_1 q{idx}",
+                stage="stage2_extract",
+                document_key="doc_1",
+                question_id=f"q{idx}",
+            )
+            with res_lock:
+                successes.append(resp.content)
+        except BudgetExceededError as exc:
+            with res_lock:
+                budget_errors.append(exc)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_worker, range(8)))
+
+    assert len(successes) == 3
+    assert len(budget_errors) == 5
+    assert all(err.reason == "max_calls" for err in budget_errors)
+    assert transport.count_calls() == 3
+    assert gw.calls_used == 3
+    assert gw.is_budget_exceeded is True
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 3
+
+
+def test_gateway_budget_max_cost_cny_stops_subsequent_calls(tmp_path: Path) -> None:
+    cfg = load_config(env={"TTR_WORK_DIR": str(tmp_path / "work")})
+    # qwen-max: 0.0024/1k input + 0.0096/1k output -> 1000 input + 1000 output = 0.012 CNY per call
+    transport = FakeModelTransport(
+        handler=lambda req: TransportResponse(
+            content="ans",
+            prompt_tokens=1000,
+            completion_tokens=1000,
+            total_tokens=2000,
+        )
+    )
+    gw = ModelGateway(
+        config=cfg,
+        transport=transport,
+        run_id="run_max_cost",
+        ledger_path=tmp_path / "runs" / "run_max_cost" / "audit.jsonl",
+        max_cost_cny=0.02,
+    )
+
+    gw.invoke(
+        model_role=ModelRole.TEXT_REASON,
+        system_prompt="sys",
+        user_prompt="q1",
+        stage="stage2_extract",
+        question_id="q1",
+    )
+    gw.invoke(
+        model_role=ModelRole.TEXT_REASON,
+        system_prompt="sys",
+        user_prompt="q2",
+        stage="stage2_extract",
+        question_id="q2",
+    )
+
+    with pytest.raises(BudgetExceededError) as exc_info:
+        gw.invoke(
+            model_role=ModelRole.TEXT_REASON,
+            system_prompt="sys",
+            user_prompt="q3",
+            stage="stage2_extract",
+            question_id="q3",
+        )
+
+    assert exc_info.value.reason == "max_cost_cny"
+    assert exc_info.value.cost_cny_used == pytest.approx(0.024)
+    assert transport.count_calls() == 2
+    assert gw.cost_cny_used == pytest.approx(0.024)
+
+
+def test_gateway_retries_respect_max_calls_budget(tmp_path: Path) -> None:
+    cfg = load_config(env={"TTR_WORK_DIR": str(tmp_path / "work")})
+    sleeps: list[float] = []
+
+    def _handler(req: TransportRequest) -> TransportResponse:
+        raise TransientTransportError("temporary 429", status_code=429)
+
+    transport = FakeModelTransport(handler=_handler)
+    gw = ModelGateway(
+        config=cfg,
+        transport=transport,
+        run_id="run_retry_budget",
+        ledger_path=tmp_path / "runs" / "run_retry_budget" / "audit.jsonl",
+        max_retries=5,
+        max_calls=2,
+        retry_base_delay_seconds=0.1,
+        sleep_fn=sleeps.append,
+    )
+
+    with pytest.raises(BudgetExceededError) as exc_info:
+        gw.invoke(
+            model_role=ModelRole.TEXT_REASON,
+            system_prompt="sys",
+            user_prompt="q1",
+            stage="stage2_extract",
+            question_id="q1",
+        )
+
+    assert exc_info.value.reason == "max_calls"
+    assert transport.count_calls() == 2
+    assert gw.calls_used == 2
+    assert sleeps == [0.1]

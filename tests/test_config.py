@@ -21,6 +21,12 @@ def test_load_config_reads_repo_defaults() -> None:
     assert cfg.pdf_render_dpi == 300
     assert cfg.pdf_triage_page_threshold == 8
     assert cfg.pdf_triage_thumbnail_dpi == 72
+    assert cfg.max_concurrency == 4
+    assert cfg.max_retries == 3
+    assert cfg.retry_base_delay_seconds == 0.5
+    assert cfg.retry_max_delay_seconds == 16.0
+    assert cfg.max_cost_cny is None
+    assert cfg.max_calls is None
 
 
 def test_env_overrides_repo_defaults(tmp_path: Path) -> None:
@@ -39,6 +45,12 @@ def test_env_overrides_repo_defaults(tmp_path: Path) -> None:
         "TTR_PDF_RENDER_DPI": "240",
         "TTR_PDF_TRIAGE_PAGE_THRESHOLD": "12",
         "TTR_PDF_TRIAGE_THUMBNAIL_DPI": "96",
+        "TTR_MAX_CONCURRENCY": "8",
+        "TTR_MAX_RETRIES": "5",
+        "TTR_RETRY_BASE_DELAY_SECONDS": "1.25",
+        "TTR_RETRY_MAX_DELAY_SECONDS": "30.0",
+        "TTR_MAX_COST_CNY": "12.5",
+        "TTR_MAX_CALLS": "200",
     }
 
     cfg = load_config(env=env)
@@ -55,6 +67,12 @@ def test_env_overrides_repo_defaults(tmp_path: Path) -> None:
     assert cfg.pdf_render_dpi == 240
     assert cfg.pdf_triage_page_threshold == 12
     assert cfg.pdf_triage_thumbnail_dpi == 96
+    assert cfg.max_concurrency == 8
+    assert cfg.max_retries == 5
+    assert cfg.retry_base_delay_seconds == 1.25
+    assert cfg.retry_max_delay_seconds == 30.0
+    assert cfg.max_cost_cny == 12.5
+    assert cfg.max_calls == 200
 
 
 def test_cli_overrides_env_without_clobbering_unset_fields(tmp_path: Path) -> None:
@@ -67,6 +85,10 @@ def test_cli_overrides_env_without_clobbering_unset_fields(tmp_path: Path) -> No
         "TTR_MODEL_VISION_EXTRACT": "qwen-vl-plus",
         "TTR_PDF_RENDER_DPI": "240",
         "TTR_PDF_TRIAGE_PAGE_THRESHOLD": "10",
+        "TTR_MAX_CONCURRENCY": "6",
+        "TTR_MAX_RETRIES": "4",
+        "TTR_MAX_COST_CNY": "15.0",
+        "TTR_MAX_CALLS": "100",
     }
     overrides = CLIOverrides(
         work_dir=cli_work,
@@ -74,6 +96,12 @@ def test_cli_overrides_env_without_clobbering_unset_fields(tmp_path: Path) -> No
         vision_extract_model=None,
         pdf_render_dpi=300,
         pdf_triage_page_threshold=5,
+        max_concurrency=2,
+        max_retries=None,
+        retry_base_delay_seconds=0.25,
+        retry_max_delay_seconds=4.0,
+        max_cost_cny=None,
+        max_calls=50,
     )
 
     cfg = load_config(env=env, cli_overrides=overrides)
@@ -84,3 +112,9 @@ def test_cli_overrides_env_without_clobbering_unset_fields(tmp_path: Path) -> No
     assert cfg.model_roles[ModelRole.VISION_EXTRACT] == "qwen-vl-plus"
     assert cfg.pdf_render_dpi == 300
     assert cfg.pdf_triage_page_threshold == 5
+    assert cfg.max_concurrency == 2
+    assert cfg.max_retries == 4
+    assert cfg.retry_base_delay_seconds == 0.25
+    assert cfg.retry_max_delay_seconds == 4.0
+    assert cfg.max_cost_cny == 15.0
+    assert cfg.max_calls == 50

@@ -14,8 +14,15 @@ from tianchi_table_recognition.gateway import (
     ComplianceError,
     ModelTransport,
 )
+from tianchi_table_recognition.models import RunStage, RunStatus
 from tianchi_table_recognition.pipeline import export_existing_run, run_pipeline
+from tianchi_table_recognition.run_store import RunResumeError
 from tianchi_table_recognition.submission import SubmissionGateError
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_BUDGET_EXCEEDED = 3
+EXIT_INTERRUPTED = 130
 
 
 def _add_common_dataset_args(parser: argparse.ArgumentParser) -> None:
@@ -41,6 +48,23 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--text-reason-model", type=str, default=None)
     run_parser.add_argument("--pdf-render-dpi", type=int, default=None)
     run_parser.add_argument("--pdf-triage-page-threshold", type=int, default=None)
+    run_parser.add_argument("--max-concurrency", type=int, default=None)
+    run_parser.add_argument("--max-retries", type=int, default=None)
+    run_parser.add_argument("--retry-base-delay", type=float, default=None)
+    run_parser.add_argument("--retry-max-delay", type=float, default=None)
+    run_parser.add_argument("--max-cost-cny", type=float, default=None)
+    run_parser.add_argument("--max-calls", type=int, default=None)
+    run_parser.add_argument(
+        "--stage",
+        choices=[s.value for s in RunStage],
+        default=RunStage.ALL.value,
+        help="Pipeline stage to execute (all, stage1 cache build, or cache-only stage2)",
+    )
+    run_parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume an interrupted or budget-halted Run identified by --run-id",
+    )
     run_parser.add_argument("--ids", type=str, default=None, help="Comma-separated question IDs")
     run_parser.add_argument("--run-id", type=str, default=None)
     run_parser.add_argument("--output", type=Path, default=None)
@@ -83,6 +107,12 @@ def main(
         text_reason_model=getattr(args, "text_reason_model", None),
         pdf_render_dpi=getattr(args, "pdf_render_dpi", None),
         pdf_triage_page_threshold=getattr(args, "pdf_triage_page_threshold", None),
+        max_concurrency=getattr(args, "max_concurrency", None),
+        max_retries=getattr(args, "max_retries", None),
+        retry_base_delay_seconds=getattr(args, "retry_base_delay", None),
+        retry_max_delay_seconds=getattr(args, "retry_max_delay", None),
+        max_cost_cny=getattr(args, "max_cost_cny", None),
+        max_calls=getattr(args, "max_calls", None),
     )
     config = load_config(cli_overrides=overrides)
 
@@ -100,7 +130,35 @@ def main(
                 export=not args.no_export,
                 allow_partial=args.allow_partial,
                 output_path=args.output,
+                stage=RunStage(args.stage),
+                resume=args.resume,
             )
+            if summary.status == RunStatus.BUDGET_EXCEEDED:
+                print(
+                    f"Run {summary.run_id} halted by budget ({summary.budget_exceeded_reason}): "
+                    f"{summary.succeeded_count}/{summary.total_questions} ok, "
+                    f"{summary.pending_count} pending, "
+                    f"calls={summary.calls_used}, cost={summary.cost_cny_used:.6f} CNY. "
+                    f"Resume with --run-id {summary.run_id} --resume."
+                )
+                return EXIT_BUDGET_EXCEEDED
+            if summary.status == RunStatus.INTERRUPTED:
+                print(
+                    f"Run {summary.run_id} interrupted: "
+                    f"{summary.succeeded_count}/{summary.total_questions} ok, "
+                    f"{summary.pending_count} pending. "
+                    f"Resume with --run-id {summary.run_id} --resume."
+                )
+                return EXIT_INTERRUPTED
+            if summary.status == RunStatus.STAGE1_COMPLETED:
+                print(
+                    f"Run {summary.run_id} Stage 1 completed: "
+                    f"cached for {summary.total_questions} questions, "
+                    f"{summary.failed_count} doc errors, "
+                    f"calls={summary.calls_used}, cost={summary.cost_cny_used:.6f} CNY."
+                )
+                return EXIT_OK
+
             print(
                 f"Run {summary.run_id} finished: "
                 f"{summary.succeeded_count}/{summary.total_questions} ok, "
@@ -112,7 +170,7 @@ def main(
                     f"{summary.submission_result.total_template_count}) to "
                     f"{summary.submission_result.output_path}"
                 )
-            return 0
+            return EXIT_OK
 
         if args.command == "export":
             res = export_existing_run(
@@ -125,12 +183,18 @@ def main(
                 f"Exported submission ({res.exported_count}/{res.total_template_count}) "
                 f"to {res.output_path}"
             )
-            return 0
-    except (SubmissionGateError, ComplianceError, DatasetSchemaError, FileNotFoundError) as exc:
+            return EXIT_OK
+    except (
+        SubmissionGateError,
+        ComplianceError,
+        DatasetSchemaError,
+        FileNotFoundError,
+        RunResumeError,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 1
+        return EXIT_ERROR
 
-    return 1
+    return EXIT_ERROR
 
 
 if __name__ == "__main__":

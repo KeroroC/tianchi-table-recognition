@@ -20,7 +20,7 @@ from tests.fixtures_factory import (
     write_questions_workbook,
     write_submission_template,
 )
-from tianchi_table_recognition.cli import main
+from tianchi_table_recognition.cli import EXIT_BUDGET_EXCEEDED, EXIT_ERROR, EXIT_OK, main
 from tianchi_table_recognition.gateway import TransportRequest, TransportResponse
 from tianchi_table_recognition.models import ModelRole
 
@@ -983,8 +983,8 @@ def test_e2e_cli_stage2_routing_decimal_sandbox_fallback_and_structure_solver(
         "secret_t4_uncertain.png",
         "secret_t4_cross_2p.pdf",
     ]
-    create_synthetic_image(docs_dir / forbidden[0], label="T4-CLEAN")
-    create_synthetic_image(docs_dir / forbidden[1], label="T4-UNC")
+    create_synthetic_image(docs_dir / forbidden[0], width=320, height=180, label="T4-CLEAN")
+    create_synthetic_image(docs_dir / forbidden[1], width=340, height=180, label="T4-UNC")
     create_synthetic_text_pdf(
         docs_dir / forbidden[2],
         ["第一页 资产负债表\n项目 金额\n货币资金 100", "资产负债表（续）\n项目 金额\n负债合计 50"],
@@ -1118,12 +1118,11 @@ def test_e2e_cli_stage2_routing_decimal_sandbox_fallback_and_structure_solver(
         ensure_ascii=False,
     )
 
-    seen_first_png = False
     q3_attempts = 0
     q4_attempts = 0
 
     def _handler(req: TransportRequest) -> TransportResponse:
-        nonlocal seen_first_png, q3_attempts, q4_attempts
+        nonlocal q3_attempts, q4_attempts
         if req.model_role == ModelRole.VISION_EXTRACT:
             img = req.images[0]
             if (img.width, img.height) == (1200, 600):
@@ -1131,8 +1130,7 @@ def test_e2e_cli_stage2_routing_decimal_sandbox_fallback_and_structure_solver(
                 assert m is not None
                 pidx = int(m.group(1))
                 return TransportResponse(content=pdf_p0_stage1 if pidx == 0 else pdf_p1_stage1)
-            if not seen_first_png:
-                seen_first_png = True
+            if (img.width, img.height) == (320, 180):
                 return TransportResponse(content=clean_stage1)
             return TransportResponse(content=uncertain_stage1)
 
@@ -1249,3 +1247,257 @@ def test_e2e_cli_stage2_routing_decimal_sandbox_fallback_and_structure_solver(
         ]
     finally:
         wb.close()
+
+
+def test_e2e_cli_staged_stage1_then_stage2_with_long_scanned_pdf(tmp_path: Path) -> None:
+    dataset_dir = tmp_path / "ds_t5_staged"
+    docs_dir = dataset_dir / "docs"
+    forbidden = ["secret_img_t5.png", "secret_scanned_10p_t5.pdf"]
+    create_synthetic_image(docs_dir / forbidden[0], label="IMG-T5")
+    create_synthetic_scanned_pdf(docs_dir / forbidden[1], [f"SCAN-{i}" for i in range(10)])
+
+    rows = [
+        SyntheticQuestionRow("001", forbidden[0], "extract", "代码是多少？", "信息表", "string"),
+        SyntheticQuestionRow(
+            "002", forbidden[1], "extract", "资产合计是多少？", "资产表", "number"
+        ),
+    ]
+    write_questions_workbook(dataset_dir / "tests.xlsx", rows)
+    write_submission_template(dataset_dir / "submission_template.xlsx", ["001", "002"])
+
+    def _stage1_handler(req: TransportRequest) -> TransportResponse:
+        if req.model_role == ModelRole.VISION_TRIAGE:
+            match = re.search(r"page_indices:\s*(\[[^\]]+\])", req.user_prompt)
+            assert match is not None
+            indices = json.loads(match.group(1))
+            pages = [
+                {
+                    "page_index": idx,
+                    "summary": "资产表" if idx == 4 else "无关页",
+                    "table_titles": ["资产表"] if idx == 4 else [],
+                    "has_table": idx == 4,
+                }
+                for idx in indices
+            ]
+            return TransportResponse(
+                content=json.dumps({"pages": pages}, ensure_ascii=False),
+                prompt_tokens=60,
+                completion_tokens=20,
+            )
+        assert req.model_role == ModelRole.VISION_EXTRACT
+        return TransportResponse(
+            content=json.dumps(
+                {
+                    "page_context_text": "资产表",
+                    "tables": [
+                        {
+                            "table_id": "t1",
+                            "title": "信息表",
+                            "row_count": 2,
+                            "col_count": 2,
+                            "header_row_count": 1,
+                            "cells": [
+                                {"row": 0, "col": 0, "text": "键", "uncertain": False},
+                                {"row": 0, "col": 1, "text": "值", "uncertain": False},
+                                {"row": 1, "col": 0, "text": "代码", "uncertain": False},
+                                {"row": 1, "col": 1, "text": "00888", "uncertain": False},
+                            ],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            prompt_tokens=100,
+            completion_tokens=40,
+        )
+
+    work_dir = tmp_path / "work"
+    t1 = FakeModelTransport(handler=_stage1_handler)
+    rc1 = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "t5_stage1",
+            "--stage",
+            "stage1",
+        ],
+        transport=t1,
+    )
+    assert rc1 == EXIT_OK
+    assert t1.count_calls(ModelRole.TEXT_REASON) == 0
+    assert t1.count_calls(ModelRole.VISION_EXTRACT) == 2
+    assert t1.count_calls(ModelRole.VISION_TRIAGE) == 3
+    t1.assert_no_filename_leak(forbidden)
+
+    out_xlsx = work_dir / "submissions" / "t5_staged.xlsx"
+    t2 = FakeModelTransport(question_responses={"001": "00888", "002": "500.00"})
+    rc2 = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "t5_stage2",
+            "--stage",
+            "stage2",
+            "--output",
+            str(out_xlsx),
+        ],
+        transport=t2,
+    )
+    assert rc2 == EXIT_OK
+    assert t2.count_calls(ModelRole.VISION_EXTRACT) == 0
+    assert t2.count_calls(ModelRole.VISION_TRIAGE) == 0
+    assert t2.count_calls(ModelRole.TEXT_REASON) == 2
+    t2.assert_no_filename_leak(forbidden)
+
+    wb = load_workbook(out_xlsx, data_only=False)
+    try:
+        ws = wb.active
+        assert ws is not None
+        assert [
+            (ws.cell(r, 1).value, ws.cell(r, 2).value, ws.cell(r, 2).number_format)
+            for r in range(1, ws.max_row + 1)
+        ] == [
+            ("id", "answer", "@"),
+            ("001", "00888", "@"),
+            ("002", "500", "@"),
+        ]
+    finally:
+        wb.close()
+
+
+def test_e2e_cli_stage2_without_cache_fails_without_vision_calls(tmp_path: Path) -> None:
+    dataset_dir, _ = _build_synthetic_dataset(tmp_path)
+    work_dir = tmp_path / "work"
+    transport = _make_fake_transport()
+
+    rc = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "t5_uncached_s2",
+            "--stage",
+            "stage2",
+        ],
+        transport=transport,
+    )
+    assert rc == EXIT_ERROR
+    assert transport.count_calls() == 0
+
+
+def test_e2e_cli_budget_halt_and_resume_zero_duplicate_calls(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dataset_dir, forbidden = _build_synthetic_dataset(tmp_path)
+    work_dir = tmp_path / "work"
+    out_xlsx = work_dir / "submissions" / "resumed_final.xlsx"
+    transport = _make_fake_transport()
+
+    # 2 docs + 2 questions = 4 calls -> stops cleanly before 003 and 004
+    rc1 = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "t5_budget_cli",
+            "--max-calls",
+            "4",
+            "--max-concurrency",
+            "1",
+            "--output",
+            str(out_xlsx),
+        ],
+        transport=transport,
+    )
+    assert rc1 == EXIT_BUDGET_EXCEEDED
+    assert not out_xlsx.exists()
+    out_text = capsys.readouterr().out
+    assert "--resume" in out_text
+    assert transport.count_calls() == 4
+
+    rc2 = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "t5_budget_cli",
+            "--resume",
+            "--max-concurrency",
+            "2",
+            "--output",
+            str(out_xlsx),
+        ],
+        transport=transport,
+    )
+    assert rc2 == EXIT_OK
+    assert out_xlsx.exists()
+    # Zero duplicate calls: total 2 vision + 4 text = 6 calls across both invocations
+    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 2
+    assert transport.count_calls(ModelRole.TEXT_REASON) == 4
+    transport.assert_no_filename_leak(forbidden)
+
+
+def test_e2e_cli_invalid_resume_returns_error(tmp_path: Path) -> None:
+    dataset_dir, _ = _build_synthetic_dataset(tmp_path)
+    work_dir = tmp_path / "work"
+    transport = _make_fake_transport()
+
+    rc_no_id = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--resume",
+        ],
+        transport=transport,
+    )
+    assert rc_no_id == EXIT_ERROR
+
+    rc_missing = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "does_not_exist",
+            "--resume",
+        ],
+        transport=transport,
+    )
+    assert rc_missing == EXIT_ERROR

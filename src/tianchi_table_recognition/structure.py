@@ -5,7 +5,12 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
-from tianchi_table_recognition.gateway import ComplianceError, EncodedImage, ModelGateway
+from tianchi_table_recognition.gateway import (
+    BudgetExceededError,
+    ComplianceError,
+    EncodedImage,
+    ModelGateway,
+)
 from tianchi_table_recognition.locator import LocatedContext, TableLocator, build_located_payload
 from tianchi_table_recognition.models import (
     AnswerFormat,
@@ -251,7 +256,7 @@ class StructureSolver:
                 solver_path=SolverPath.STRUCTURE_VISION_VERIFY,
                 vision_verified=True,
             )
-        except ComplianceError:
+        except (ComplianceError, BudgetExceededError):
             raise
         except Exception as exc:
             return QuestionResult(

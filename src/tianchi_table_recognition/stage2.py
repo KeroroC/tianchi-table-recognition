@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from tianchi_table_recognition.gateway import ComplianceError, ModelGateway
+from tianchi_table_recognition.gateway import BudgetExceededError, ComplianceError, ModelGateway
 from tianchi_table_recognition.locator import TableLocator, build_located_payload
 from tianchi_table_recognition.models import (
     ModelRole,
@@ -101,7 +101,7 @@ class ExtractSolver:
                 artifact=located.pages,
                 solver_path=SolverPath.EXTRACT,
             )
-        except ComplianceError:
+        except (ComplianceError, BudgetExceededError):
             raise
         except Exception as exc:
             return QuestionResult(
@@ -213,7 +213,7 @@ class ThinkingSolver:
                 )
                 last_code = extract_python_code(repair_response.content)
                 sandbox_result = self._sandbox.execute(last_code, context=sandbox_context)
-        except ComplianceError:
+        except (ComplianceError, BudgetExceededError):
             raise
         except Exception as exc:
             sandbox_result = SandboxResult(
@@ -252,7 +252,7 @@ class ThinkingSolver:
                 fallback_no_python=True,
                 python_retry_count=retry_count,
             )
-        except ComplianceError:
+        except (ComplianceError, BudgetExceededError):
             raise
         except Exception as exc:
             return QuestionResult(

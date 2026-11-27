@@ -7,6 +7,7 @@ import io
 import math
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, cast
 
@@ -29,6 +30,7 @@ _BARE_PAGE_NUMBER_LINE_RE = re.compile(
 _WHITESPACE_RE = re.compile(r"\s+")
 _MIN_NATIVE_TEXT_CHARS = 2
 _NATIVE_TEXT_MIN_PAGE_RATIO = 0.8
+_PYMUPDF_LOCK = threading.Lock()
 
 
 class PreparedPage(BaseModel):
@@ -71,16 +73,17 @@ def _open_pdf(source_path: Path) -> Any:
 
 def inspect_pdf(source_path: Path) -> PdfInspection:
     """Inspect a PDF Source Document for page count and embedded native text layer."""
-    doc = _open_pdf(source_path)
-    try:
-        page_count = int(doc.page_count)
-        if page_count <= 0:
-            raise ValueError(f"PDF has no pages: {source_path}")
-        page_texts = tuple(
-            str(doc.load_page(idx).get_text("text")).strip() for idx in range(page_count)
-        )
-    finally:
-        doc.close()
+    with _PYMUPDF_LOCK:
+        doc = _open_pdf(source_path)
+        try:
+            page_count = int(doc.page_count)
+            if page_count <= 0:
+                raise ValueError(f"PDF has no pages: {source_path}")
+            page_texts = tuple(
+                str(doc.load_page(idx).get_text("text")).strip() for idx in range(page_count)
+            )
+        finally:
+            doc.close()
 
     pages_with_text = sum(1 for txt in page_texts if _has_meaningful_native_text(txt))
     required_pages = max(1, math.ceil(page_count * _NATIVE_TEXT_MIN_PAGE_RATIO))
@@ -154,17 +157,23 @@ class OriginalPageStore:
         if page_index < 0:
             raise ValueError(f"page_index must be >= 0, got {page_index}")
 
-        doc = _open_pdf(doc_ref.source_path)
-        try:
-            if page_index >= int(doc.page_count):
-                raise IndexError(
-                    f"page_index {page_index} out of range for PDF with {doc.page_count} pages"
+        with _PYMUPDF_LOCK:
+            doc = _open_pdf(doc_ref.source_path)
+            try:
+                if page_index >= int(doc.page_count):
+                    raise IndexError(
+                        f"page_index {page_index} out of range for PDF with {doc.page_count} pages"
+                    )
+                page = doc.load_page(page_index)
+                pix = page.get_pixmap(dpi=dpi, alpha=False)
+                return (
+                    int(pix.width),
+                    int(pix.height),
+                    bytes(pix.samples),
+                    bytes(pix.tobytes("png")),
                 )
-            page = doc.load_page(page_index)
-            pix = page.get_pixmap(dpi=dpi, alpha=False)
-            return int(pix.width), int(pix.height), bytes(pix.samples), bytes(pix.tobytes("png"))
-        finally:
-            doc.close()
+            finally:
+                doc.close()
 
     def preserve_image_document(self, doc_ref: SourceDocumentRef) -> PreparedPage:
         """Correct EXIF orientation and persist full-resolution PNG without mutating source."""

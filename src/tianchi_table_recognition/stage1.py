@@ -30,7 +30,7 @@ from tianchi_table_recognition.preprocessing import (
     inspect_pdf,
 )
 from tianchi_table_recognition.text_matching import strip_json_fences
-from tianchi_table_recognition.triage import triage_long_pdf
+from tianchi_table_recognition.triage import TriageCacheMissError, triage_long_pdf
 
 DEFAULT_STAGE1_SYSTEM_PROMPT = (
     "You are an expert multimodal table structure and content extractor. "
@@ -48,6 +48,10 @@ DEFAULT_STAGE1_USER_PROMPT = (
 
 class Stage1ExtractionError(RuntimeError):
     """Raised when Stage 1 extraction output cannot be parsed into a PageArtifact."""
+
+
+class Stage1CacheMissError(FileNotFoundError):
+    """Raised when Stage 1 cache_only=True encounters a missing PageArtifact or triage cache."""
 
 
 class _RawPagePayload(BaseModel):
@@ -248,6 +252,7 @@ def _extract_or_load_page(
     cache: PageArtifactCache,
     extractor: PageExtractor,
     model_id: str,
+    cache_only: bool = False,
 ) -> PageArtifact:
     key = CacheKey(
         document_hash=doc_ref.document_hash,
@@ -261,6 +266,11 @@ def _extract_or_load_page(
     cached = cache.get(key)
     if cached is not None:
         return cached
+    if cache_only:
+        raise Stage1CacheMissError(
+            f"Missing cached Stage 1 PageArtifact for {doc_ref.document_key} "
+            f"p{prepared.page_index} (model={model_id})"
+        )
 
     encoded = encode_prepared_page(prepared)
     artifact = extractor.extract_page(
@@ -285,6 +295,7 @@ def extract_document(
     pdf_render_dpi: int = 300,
     pdf_triage_page_threshold: int = 8,
     pdf_triage_thumbnail_dpi: int = 72,
+    cache_only: bool = False,
 ) -> DocumentExtractionResult:
     """Extract and atomically cache page-level PageArtifacts for image or PDF Source Documents."""
     active_store = page_store or OriginalPageStore(cache.cache_dir)
@@ -299,6 +310,7 @@ def extract_document(
             cache=cache,
             extractor=active_extractor,
             model_id=model_id,
+            cache_only=cache_only,
         )
         return DocumentExtractionResult(
             document_key=doc_ref.document_key,
@@ -320,15 +332,19 @@ def extract_document(
         triage_mode = TriageMode.SHORT_DOCUMENT
         selected_pages = tuple(range(inspection.page_count))
     else:
-        triage = triage_long_pdf(
-            doc_ref=doc_ref,
-            inspection=inspection,
-            questions=questions,
-            gateway=gateway,
-            page_store=active_store,
-            thumbnail_dpi=pdf_triage_thumbnail_dpi,
-            cache_dir=cache.cache_dir,
-        )
+        try:
+            triage = triage_long_pdf(
+                doc_ref=doc_ref,
+                inspection=inspection,
+                questions=questions,
+                gateway=gateway,
+                page_store=active_store,
+                thumbnail_dpi=pdf_triage_thumbnail_dpi,
+                cache_dir=cache.cache_dir,
+                cache_only=cache_only,
+            )
+        except TriageCacheMissError as exc:
+            raise Stage1CacheMissError(str(exc)) from exc
         triage_mode = triage.mode
         selected_pages = tuple(sorted(set(triage.candidate_pages)))
 
@@ -344,6 +360,7 @@ def extract_document(
                 cache=cache,
                 extractor=active_extractor,
                 model_id=model_id,
+                cache_only=cache_only,
             )
         )
 

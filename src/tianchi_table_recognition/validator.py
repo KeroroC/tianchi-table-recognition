@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from tianchi_table_recognition.gateway import ComplianceError, ModelGateway
+from tianchi_table_recognition.gateway import BudgetExceededError, ComplianceError, ModelGateway
 from tianchi_table_recognition.models import (
     AnswerFormat,
     ModelRole,
@@ -799,7 +799,7 @@ class AnswerValidator:
                     document_key=question.document_key,
                     question_id=question.id,
                 )
-            except ComplianceError:
+            except (ComplianceError, BudgetExceededError):
                 raise
             except Exception as exc:
                 last_error = f"JSON repair call failed: {exc}"

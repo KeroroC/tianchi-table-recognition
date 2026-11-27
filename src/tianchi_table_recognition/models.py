@@ -54,6 +54,24 @@ class SolverPath(StrEnum):
     STRUCTURE_VISION_VERIFY = "structure_vision_verify"
 
 
+class RunStage(StrEnum):
+    """Execution scope of a pipeline Run."""
+
+    ALL = "all"
+    STAGE1 = "stage1"
+    STAGE2 = "stage2"
+
+
+class RunStatus(StrEnum):
+    """Lifecycle status of a persisted pipeline Run."""
+
+    RUNNING = "running"
+    COMPLETED = "completed"
+    STAGE1_COMPLETED = "stage1_completed"
+    BUDGET_EXCEEDED = "budget_exceeded"
+    INTERRUPTED = "interrupted"
+
+
 class Question(BaseModel):
     """Single evaluation item stripped of original Source Document filenames."""
 

@@ -12,7 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from tianchi_table_recognition.gateway import ComplianceError, ModelGateway
+from tianchi_table_recognition.gateway import BudgetExceededError, ComplianceError, ModelGateway
 from tianchi_table_recognition.io_utils import atomic_write_text
 from tianchi_table_recognition.models import ModelRole, Question, SourceDocumentRef, TriageMode
 from tianchi_table_recognition.preprocessing import OriginalPageStore, PdfInspection
@@ -50,6 +50,10 @@ _MAX_CONTINUATION_STEPS = 4
 
 class TriageError(RuntimeError):
     """Raised when vision_triage output cannot be parsed into valid page index entries."""
+
+
+class TriageCacheMissError(FileNotFoundError):
+    """Raised when cache_only=True and a required vision_triage index cache is absent."""
 
 
 class PageIndexEntry(BaseModel):
@@ -200,6 +204,7 @@ def _build_vision_triage_entries(
     thumbnail_dpi: int,
     cache_dir: Path | None,
     batch_size: int,
+    cache_only: bool = False,
 ) -> tuple[PageIndexEntry, ...]:
     model_id = gateway.model_for_role(ModelRole.VISION_TRIAGE)
     prompt_material = f"{DEFAULT_TRIAGE_SYSTEM_PROMPT}\n---\n{DEFAULT_TRIAGE_USER_PROMPT}"
@@ -223,6 +228,11 @@ def _build_vision_triage_entries(
             if cache_key.matches(cached, page_count):
                 return cached.entries
 
+    if cache_only:
+        raise TriageCacheMissError(
+            f"Missing cached vision_triage index for {doc_ref.document_key} under cache_only=True"
+        )
+
     all_entries: list[PageIndexEntry] = []
     step = max(1, batch_size)
     for start in range(0, page_count, step):
@@ -245,7 +255,7 @@ def _build_vision_triage_entries(
                 stage=_TRIAGE_STAGE_NAME,
                 document_key=doc_ref.document_key,
             )
-        except ComplianceError:
+        except (ComplianceError, BudgetExceededError):
             raise
         batch_entries = _parse_triage_batch_response(response.content, batch_indices)
         all_entries.extend(batch_entries)
@@ -417,6 +427,7 @@ def triage_long_pdf(
     thumbnail_dpi: int = 72,
     cache_dir: Path | None = None,
     batch_size: int = 4,
+    cache_only: bool = False,
 ) -> TriageResult:
     """Run Page Triage on a long PDF via native text index or vision_triage fallback."""
     if inspection.has_native_text_layer:
@@ -432,6 +443,7 @@ def triage_long_pdf(
             thumbnail_dpi=thumbnail_dpi,
             cache_dir=cache_dir,
             batch_size=batch_size,
+            cache_only=cache_only,
         )
 
     candidate_pages, per_question = select_candidate_pages(entries, questions)

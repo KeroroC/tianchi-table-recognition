@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
@@ -18,10 +19,12 @@ class FakeModelTransport:
     question_responses: dict[str, str] = field(default_factory=dict)
     document_responses: dict[str, str] = field(default_factory=dict)
     requests: list[TransportRequest] = field(default_factory=list)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def send(self, request: TransportRequest) -> TransportResponse:
         """Record outbound request and return a deterministic response."""
-        self.requests.append(request)
+        with self._lock:
+            self.requests.append(request)
         if self.handler is not None:
             return self.handler(request)
 

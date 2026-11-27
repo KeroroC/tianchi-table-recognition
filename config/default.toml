@@ -7,6 +7,10 @@ documents_dir = "."
 pdf_render_dpi = 300
 pdf_triage_page_threshold = 8
 pdf_triage_thumbnail_dpi = 72
+max_concurrency = 4
+max_retries = 3
+retry_base_delay_seconds = 0.5
+retry_max_delay_seconds = 16.0
 
 [model_roles]
 vision_extract = "qwen-vl-max"
