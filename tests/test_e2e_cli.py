@@ -16,6 +16,7 @@ from tests.fixtures_factory import (
     create_synthetic_image,
     create_synthetic_image_with_exif,
     create_synthetic_scanned_pdf,
+    create_synthetic_table_page,
     create_synthetic_text_pdf,
     write_questions_workbook,
     write_submission_template,
@@ -1766,3 +1767,233 @@ def test_e2e_cli_compare_runs_outputs_markdown_and_json_without_filename_leaks(
     assert [d["question_id"] for d in cmp_payload["diffs"]] == ["002", "004"]
     for fname in forbidden:
         assert fname not in cmp_json_out.read_text(encoding="utf-8")
+
+
+def test_e2e_cli_quality_routing_and_table_region_cropping_with_cache_isolation(
+    tmp_path: Path,
+) -> None:
+    dataset_dir = tmp_path / "ds_t7"
+    docs_dir = dataset_dir / "docs"
+    forbidden = [
+        "secret_rotated_90.png",
+        "secret_lowres_scan.png",
+        "secret_noisy_header_footer.png",
+        "secret_clean_highres.png",
+    ]
+
+    rot_spec = create_synthetic_table_page(
+        docs_dir / forbidden[0],
+        width=1200,
+        height=900,
+        table_rect=(120, 180, 1080, 720),
+        rows=5,
+        cols=4,
+        header_text="ROTATED REPORT",
+        rotate_cw_degrees=90,
+    )
+    lowres_spec = create_synthetic_table_page(
+        docs_dir / forbidden[1],
+        width=520,
+        height=360,
+        table_rect=(50, 70, 470, 300),
+        rows=4,
+        cols=3,
+        font_size=12,
+    )
+    noisy_spec = create_synthetic_table_page(
+        docs_dir / forbidden[2],
+        width=1200,
+        height=1000,
+        table_rect=(150, 260, 1050, 740),
+        rows=5,
+        cols=4,
+        header_text="CONFIDENTIAL HEADER",
+        body_lines=("Introductory prose above the table.",),
+        footer_text="Page 1 Footer",
+    )
+    clean_spec = create_synthetic_table_page(
+        docs_dir / forbidden[3],
+        width=1400,
+        height=1000,
+        table_rect=(140, 180, 1260, 820),
+        rows=6,
+        cols=4,
+    )
+    raw_bytes_before = {name: (docs_dir / name).read_bytes() for name in forbidden}
+
+    rows = [
+        SyntheticQuestionRow(
+            "001", forbidden[0], "extract", "旋转表金额是多少？", "T1", "number"
+        ),
+        SyntheticQuestionRow(
+            "002", forbidden[1], "extract", "低清表数值是多少？", "T1", "number"
+        ),
+        SyntheticQuestionRow(
+            "003", forbidden[2], "extract", "带页眉表代码是什么？", "T1", "string"
+        ),
+        SyntheticQuestionRow(
+            "004", forbidden[3], "extract", "高清表日期是什么？", "T1", "string"
+        ),
+    ]
+    write_questions_workbook(dataset_dir / "tests.xlsx", rows)
+    write_submission_template(
+        dataset_dir / "submission_template.xlsx", ["001", "002", "003", "004"]
+    )
+
+    def _handler(req: TransportRequest) -> TransportResponse:
+        if req.model_role == ModelRole.VISION_EXTRACT:
+            payload = json.dumps(
+                {
+                    "page_context_text": "提取表上下文",
+                    "tables": [
+                        {
+                            "table_id": "t1",
+                            "title": "T1明细",
+                            "row_count": 2,
+                            "col_count": 2,
+                            "header_row_count": 1,
+                            "cells": [
+                                {"row": 0, "col": 0, "text": "字段", "bbox": [16, 16, 120, 48]},
+                                {"row": 0, "col": 1, "text": "值", "bbox": [120, 16, 220, 48]},
+                                {"row": 1, "col": 0, "text": "项目", "bbox": [16, 48, 120, 80]},
+                                {"row": 1, "col": 1, "text": "888", "bbox": [120, 48, 220, 80]},
+                            ],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            return TransportResponse(
+                content=payload, prompt_tokens=100, completion_tokens=40, total_tokens=140
+            )
+        answers = {"001": "1250", "002": "350", "003": "00789", "004": "2024-06-30"}
+        assert req.question_id is not None
+        return TransportResponse(
+            content=answers[req.question_id],
+            prompt_tokens=60,
+            completion_tokens=20,
+            total_tokens=80,
+        )
+
+    work_dir = tmp_path / "work"
+    out_xlsx = work_dir / "submissions" / "t7_enhanced.xlsx"
+    transport = FakeModelTransport(handler=_handler)
+
+    rc = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "t7_enhanced",
+            "--image-enhancement",
+            "--table-region-crop",
+            "--output",
+            str(out_xlsx),
+        ],
+        transport=transport,
+    )
+    assert rc == EXIT_OK
+    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 4
+    assert transport.count_calls(ModelRole.TEXT_REASON) == 4
+    transport.assert_no_filename_leak(forbidden)
+
+    run_meta = json.loads((work_dir / "runs" / "t7_enhanced" / "run_meta.json").read_text("utf-8"))
+    assert run_meta["stage1_options"]["enable_image_enhancement"] is True
+    assert run_meta["stage1_options"]["enable_table_region_crop"] is True
+    doc_registry = run_meta["document_registry"]
+    key_by_name = {info["file_name"]: key for key, info in doc_registry.items()}
+    vision_by_key = {
+        req.document_key: req.images[0]
+        for req in transport.requests
+        if req.model_role == ModelRole.VISION_EXTRACT and req.document_key is not None
+    }
+
+    # Verify rotated doc became upright landscape and cropped smaller than full page
+    rot_sent = vision_by_key[key_by_name[forbidden[0]]]
+    assert rot_sent.width > rot_sent.height
+    assert rot_sent.width < 1200 and rot_sent.height < 900
+
+    # Verify low-res doc was 2x upscaled (~1040x720) then cropped around table (~864x484)
+    lowres_sent = vision_by_key[key_by_name[forbidden[1]]]
+    assert lowres_sent.width > (lowres_spec.width)
+    assert lowres_sent.width < 1040 and lowres_sent.height < 720
+
+    # Verify noisy header/footer doc was cropped to exclude header/footer
+    noisy_sent = vision_by_key[key_by_name[forbidden[2]]]
+    assert noisy_sent.width < noisy_spec.width and noisy_sent.height < noisy_spec.height
+
+    # Verify clean highres doc was cropped without over-enhancement
+    clean_sent = vision_by_key[key_by_name[forbidden[3]]]
+    assert clean_sent.width < clean_spec.width and clean_sent.height < clean_spec.height
+
+    # Verify cached v2.0 PageArtifacts record preprocessing, TableRegions, and mapped bboxes
+    artifact_files = list((work_dir / "cache" / "page_artifacts").glob("*.json"))
+    assert len(artifact_files) == 4
+    artifacts_by_key = {}
+    for af in artifact_files:
+        raw_txt = af.read_text(encoding="utf-8")
+        for fname in forbidden:
+            assert fname not in raw_txt
+        parsed = json.loads(raw_txt)
+        artifacts_by_key[parsed["document_key"]] = parsed
+
+    clean_art = artifacts_by_key[key_by_name[forbidden[3]]]
+    assert clean_art["stage_version"] == "2.0"
+    assert clean_art["preprocessing"]["operations_applied"] == []
+    assert len(clean_art["table_regions"]) == 1
+
+    rot_art = artifacts_by_key[key_by_name[forbidden[0]]]
+    assert rot_art["preprocessing"]["rotation_cw_degrees"] == 270
+    rot_orig_bbox = rot_art["table_regions"][0]["original_page_bbox"]
+    assert rot_orig_bbox[0] <= rot_spec.original_table_rects[0][0] + 1.0
+    assert rot_orig_bbox[2] >= rot_spec.original_table_rects[0][2] - 1.0
+
+    # Verify original source images were never modified
+    for fname, before_bytes in raw_bytes_before.items():
+        assert (docs_dir / fname).read_bytes() == before_bytes
+
+    # Verify Excel output uses @ pure text cells
+    wb = load_workbook(out_xlsx, data_only=False)
+    try:
+        ws = wb.active
+        assert ws is not None
+        assert [
+            (ws.cell(r, 1).value, ws.cell(r, 2).value, ws.cell(r, 2).number_format)
+            for r in range(1, ws.max_row + 1)
+        ] == [
+            ("id", "answer", "@"),
+            ("001", "1250", "@"),
+            ("002", "350", "@"),
+            ("003", "00789", "@"),
+            ("004", "2024-06-30", "@"),
+        ]
+    finally:
+        wb.close()
+
+    # Running baseline (--no-image-enhancement --no-table-region-crop) must NOT hit v2.0 cache
+    rc_base = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "t7_baseline",
+            "--no-image-enhancement",
+            "--no-table-region-crop",
+            "--no-export",
+        ],
+        transport=transport,
+    )
+    assert rc_base == EXIT_OK
+    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 8
+    assert len(list((work_dir / "cache" / "page_artifacts").glob("*.json"))) == 8
+

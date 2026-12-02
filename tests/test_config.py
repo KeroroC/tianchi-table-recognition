@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from tianchi_table_recognition.config import CLIOverrides, load_config
 from tianchi_table_recognition.models import ModelRole
 
@@ -27,6 +29,14 @@ def test_load_config_reads_repo_defaults() -> None:
     assert cfg.retry_max_delay_seconds == 16.0
     assert cfg.max_cost_cny is None
     assert cfg.max_calls is None
+    assert cfg.enable_image_enhancement is False
+    assert cfg.enable_table_region_crop is False
+    assert cfg.low_res_min_edge == 900
+    assert cfg.low_res_max_edge == 1400
+    assert cfg.low_res_upscale_factor == 2
+    assert cfg.clahe_clip_limit == 2.0
+    assert cfg.clahe_tile_grid_size == 8
+    assert cfg.table_region_margin_px == 12
 
 
 def test_env_overrides_repo_defaults(tmp_path: Path) -> None:
@@ -118,3 +128,41 @@ def test_cli_overrides_env_without_clobbering_unset_fields(tmp_path: Path) -> No
     assert cfg.retry_max_delay_seconds == 4.0
     assert cfg.max_cost_cny == 15.0
     assert cfg.max_calls == 50
+
+
+def test_layer1_and_layer2_env_and_cli_overrides() -> None:
+    env = {
+        "TTR_ENABLE_IMAGE_ENHANCEMENT": "true",
+        "TTR_ENABLE_TABLE_REGION_CROP": "0",
+        "TTR_LOW_RES_MIN_EDGE": "800",
+        "TTR_LOW_RES_MAX_EDGE": "1200",
+        "TTR_LOW_RES_UPSCALE_FACTOR": "3",
+        "TTR_CLAHE_CLIP_LIMIT": "2.5",
+        "TTR_CLAHE_TILE_GRID_SIZE": "6",
+        "TTR_TABLE_REGION_MARGIN_PX": "16",
+    }
+    cfg_env = load_config(env=env)
+    assert cfg_env.enable_image_enhancement is True
+    assert cfg_env.enable_table_region_crop is False
+    assert cfg_env.low_res_min_edge == 800
+    assert cfg_env.low_res_max_edge == 1200
+    assert cfg_env.low_res_upscale_factor == 3
+    assert cfg_env.clahe_clip_limit == 2.5
+    assert cfg_env.clahe_tile_grid_size == 6
+    assert cfg_env.table_region_margin_px == 16
+
+    cfg_cli = load_config(
+        env=env,
+        cli_overrides=CLIOverrides(
+            enable_image_enhancement=False,
+            enable_table_region_crop=True,
+            table_region_margin_px=20,
+        ),
+    )
+    assert cfg_cli.enable_image_enhancement is False
+    assert cfg_cli.enable_table_region_crop is True
+    assert cfg_cli.table_region_margin_px == 20
+
+    with pytest.raises(ValueError, match="TTR_ENABLE_IMAGE_ENHANCEMENT"):
+        load_config(env={"TTR_ENABLE_IMAGE_ENHANCEMENT": "maybe"})
+

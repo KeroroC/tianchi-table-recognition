@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import io
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
+import numpy as np
 import pymupdf
 from openpyxl import Workbook
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 
 @dataclass(frozen=True)
@@ -172,3 +174,229 @@ def write_submission_template(path: Path, ids: list[str]) -> Path:
     wb.save(path)
     wb.close()
     return path
+
+
+@dataclass(frozen=True)
+class SyntheticTablePageResult:
+    """Metadata and ground-truth boxes for a generated synthetic table page image."""
+
+    path: Path
+    width: int
+    height: int
+    upright_width: int
+    upright_height: int
+    upright_table_rects: tuple[tuple[int, int, int, int], ...]
+    original_table_rects: tuple[tuple[float, float, float, float], ...]
+
+
+def _draw_synthetic_table(
+    draw: ImageDraw.ImageDraw,
+    rect: tuple[int, int, int, int],
+    *,
+    rows: int,
+    cols: int,
+    style: Literal["grid", "three_line", "borderless"],
+    font: ImageFont.ImageFont | ImageFont.FreeTypeFont,
+    prefix: str,
+) -> None:
+    x1, y1, x2, y2 = rect
+    rh = max(24, (y2 - y1) // max(1, rows))
+    cw = max(60, (x2 - x1) // max(1, cols))
+
+    if style == "grid":
+        for r in range(rows + 1):
+            y = y1 + r * rh if r < rows else y2
+            draw.line([(x1, y), (x2, y)], fill=(0, 0, 0), width=2)
+        for c in range(cols + 1):
+            x = x1 + c * cw if c < cols else x2
+            draw.line([(x, y1), (x, y2)], fill=(0, 0, 0), width=2)
+    elif style == "three_line":
+        draw.line([(x1, y1), (x2, y1)], fill=(0, 0, 0), width=3)
+        draw.line([(x1, y1 + rh), (x2, y1 + rh)], fill=(0, 0, 0), width=2)
+        draw.line([(x1, y2), (x2, y2)], fill=(0, 0, 0), width=3)
+
+    for r in range(rows):
+        y_top = y1 + r * rh
+        for c in range(cols):
+            x_left = x1 + c * cw
+            text = (
+                f"{prefix} Col{c + 1}"
+                if r == 0
+                else (f"Row{r} Item" if c == 0 else f"{(r * 100 + c * 25)}.50")
+            )
+            draw.text((x_left + 10, y_top + max(6, rh // 4)), text, fill=(0, 0, 0), font=font)
+
+
+def _rotate_upright_point_to_cw(
+    x: float,
+    y: float,
+    uw: int,
+    uh: int,
+    rotate_cw_degrees: Literal[0, 90, 180, 270],
+) -> tuple[float, float]:
+    if rotate_cw_degrees == 0:
+        return (x, y)
+    if rotate_cw_degrees == 90:
+        return (float(uh) - y, x)
+    if rotate_cw_degrees == 180:
+        return (float(uw) - x, float(uh) - y)
+    return (y, float(uw) - x)
+
+
+def _apply_degradations(
+    img: Image.Image,
+    *,
+    low_contrast_range: tuple[int, int] | None,
+    shadow_strength: float,
+) -> Image.Image:
+    arr: Any = np.asarray(img, dtype=np.float32)
+    if low_contrast_range is not None:
+        lo, hi = low_contrast_range
+        arr = lo + (arr / 255.0) * float(hi - lo)
+    if shadow_strength > 0.0:
+        h, w, _ = arr.shape
+        xs = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+        ys = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+        grad = np.float32(1.0) - np.float32(shadow_strength) * (
+            np.float32(0.65) * xs + np.float32(0.35) * ys
+        )
+        arr = arr * grad[:, :, None]
+    clipped = np.clip(arr, 0.0, 255.0).astype(np.uint8)
+    return Image.fromarray(clipped, mode="RGB")
+
+
+def create_synthetic_table_page(
+    path: Path,
+    *,
+    width: int = 1200,
+    height: int = 1000,
+    table_rect: tuple[int, int, int, int] = (120, 220, 1080, 740),
+    rows: int = 6,
+    cols: int = 4,
+    style: Literal["grid", "three_line", "borderless"] = "grid",
+    header_text: str | None = None,
+    body_lines: Sequence[str] = (),
+    footer_text: str | None = None,
+    second_table_rect: tuple[int, int, int, int] | None = None,
+    second_table_rows: int = 4,
+    second_table_cols: int = 3,
+    second_table_style: Literal["grid", "three_line", "borderless"] = "grid",
+    rotate_cw_degrees: Literal[0, 90, 180, 270] = 0,
+    skew_degrees: float = 0.0,
+    low_contrast_range: tuple[int, int] | None = None,
+    shadow_strength: float = 0.0,
+    font_size: int = 18,
+    image_format: str = "PNG",
+) -> SyntheticTablePageResult:
+    """Create a realistic synthetic table page image with optional noise, skew, or rotation."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", (width, height), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(size=font_size)
+
+    if header_text:
+        draw.text((80, 28), header_text, fill=(0, 0, 0), font=font)
+        draw.line([(80, 62), (width - 80, 62)], fill=(0, 0, 0), width=1)
+
+    body_y = 82
+    for line in body_lines:
+        draw.text((80, body_y), line, fill=(0, 0, 0), font=font)
+        body_y += font_size + 10
+
+    upright_rects: list[tuple[int, int, int, int]] = [table_rect]
+    _draw_synthetic_table(
+        draw,
+        table_rect,
+        rows=rows,
+        cols=cols,
+        style=style,
+        font=font,
+        prefix="T1",
+    )
+
+    if second_table_rect is not None:
+        upright_rects.append(second_table_rect)
+        _draw_synthetic_table(
+            draw,
+            second_table_rect,
+            rows=second_table_rows,
+            cols=second_table_cols,
+            style=second_table_style,
+            font=font,
+            prefix="T2",
+        )
+
+    if footer_text:
+        draw.line([(80, height - 64), (width - 80, height - 64)], fill=(0, 0, 0), width=1)
+        draw.text((80, height - 48), footer_text, fill=(0, 0, 0), font=font)
+
+    if low_contrast_range is not None or shadow_strength > 0.0:
+        img = _apply_degradations(
+            img,
+            low_contrast_range=low_contrast_range,
+            shadow_strength=shadow_strength,
+        )
+
+    # Apply skew (CCW) before 90-degree CW rotation so original coords remain traceable.
+    skewed_rects: list[tuple[float, float, float, float]] = []
+    if abs(skew_degrees) > 1e-6:
+        w_pre, h_pre = img.size
+        img = img.rotate(
+            skew_degrees,
+            resample=Image.Resampling.BICUBIC,
+            expand=True,
+            fillcolor=(255, 255, 255),
+        )
+        w_post, h_post = img.size
+        rad = math.radians(skew_degrees)
+        c, s = math.cos(rad), math.sin(rad)
+        for rx1, ry1, rx2, ry2 in upright_rects:
+            pts = []
+            for px, py in ((rx1, ry1), (rx2, ry1), (rx2, ry2), (rx1, ry2)):
+                dx, dy = px - w_pre / 2.0, py - h_pre / 2.0
+                pts.append((w_post / 2.0 + dx * c + dy * s, h_post / 2.0 - dx * s + dy * c))
+            skewed_rects.append(
+                (
+                    min(p[0] for p in pts),
+                    min(p[1] for p in pts),
+                    max(p[0] for p in pts),
+                    max(p[1] for p in pts),
+                )
+            )
+    else:
+        skewed_rects = [(float(r[0]), float(r[1]), float(r[2]), float(r[3])) for r in upright_rects]
+
+    pre_rot_w, pre_rot_h = img.size
+    if rotate_cw_degrees == 90:
+        img = img.transpose(Image.Transpose.ROTATE_270)
+    elif rotate_cw_degrees == 180:
+        img = img.transpose(Image.Transpose.ROTATE_180)
+    elif rotate_cw_degrees == 270:
+        img = img.transpose(Image.Transpose.ROTATE_90)
+
+    final_rects: list[tuple[float, float, float, float]] = []
+    for s_rx1, s_ry1, s_rx2, s_ry2 in skewed_rects:
+        pts = [
+            _rotate_upright_point_to_cw(px, py, pre_rot_w, pre_rot_h, rotate_cw_degrees)
+            for px, py in ((s_rx1, s_ry1), (s_rx2, s_ry1), (s_rx2, s_ry2), (s_rx1, s_ry2))
+        ]
+        final_rects.append(
+            (
+                min(p[0] for p in pts),
+                min(p[1] for p in pts),
+                max(p[0] for p in pts),
+                max(p[1] for p in pts),
+            )
+        )
+
+    img.save(path, format=image_format)
+    final_w, final_h = img.size
+    return SyntheticTablePageResult(
+        path=path,
+        width=final_w,
+        height=final_h,
+        upright_width=width,
+        upright_height=height,
+        upright_table_rects=tuple(upright_rects),
+        original_table_rects=tuple(final_rects),
+    )

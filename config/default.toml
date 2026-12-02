@@ -11,6 +11,14 @@ max_concurrency = 4
 max_retries = 3
 retry_base_delay_seconds = 0.5
 retry_max_delay_seconds = 16.0
+enable_image_enhancement = false
+enable_table_region_crop = false
+low_res_min_edge = 900
+low_res_max_edge = 1400
+low_res_upscale_factor = 2
+clahe_clip_limit = 2.0
+clahe_tile_grid_size = 8
+table_region_margin_px = 12
 
 [model_roles]
 vision_extract = "qwen-vl-max"

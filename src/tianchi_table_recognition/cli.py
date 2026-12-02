@@ -55,6 +55,18 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--text-reason-model", type=str, default=None)
     run_parser.add_argument("--pdf-render-dpi", type=int, default=None)
     run_parser.add_argument("--pdf-triage-page-threshold", type=int, default=None)
+    run_parser.add_argument(
+        "--image-enhancement",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable Layer 1 quality-aware rotation, deskew, upscaling, and CLAHE/shadow removal",
+    )
+    run_parser.add_argument(
+        "--table-region-crop",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable Layer 2 layout detection and TableRegion cropping before Stage 1 extraction",
+    )
     run_parser.add_argument("--max-concurrency", type=int, default=None)
     run_parser.add_argument("--max-retries", type=int, default=None)
     run_parser.add_argument("--retry-base-delay", type=float, default=None)
@@ -155,6 +167,8 @@ def main(
         retry_max_delay_seconds=getattr(args, "retry_max_delay", None),
         max_cost_cny=getattr(args, "max_cost_cny", None),
         max_calls=getattr(args, "max_calls", None),
+        enable_image_enhancement=getattr(args, "image_enhancement", None),
+        enable_table_region_crop=getattr(args, "table_region_crop", None),
     )
     config = load_config(cli_overrides=overrides)
 

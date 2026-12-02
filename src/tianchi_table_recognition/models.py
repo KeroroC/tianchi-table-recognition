@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal
@@ -125,6 +127,225 @@ class TableCell(BaseModel):
     uncertain: bool = False
 
 
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def _bbox_corners(bbox: Sequence[float]) -> list[tuple[float, float]]:
+    if len(bbox) != 4:
+        raise ValueError(f"Expected bbox of length 4, got {len(bbox)}")
+    x1, y1, x2, y2 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+    return [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+
+
+class PageCoordinateTransform(BaseModel):
+    """Reversible geometric transform between original and preprocessed page coordinates."""
+
+    model_config = ConfigDict(frozen=True)
+
+    original_width: int = Field(gt=0)
+    original_height: int = Field(gt=0)
+    rotated_width: int = Field(gt=0)
+    rotated_height: int = Field(gt=0)
+    deskewed_width: int = Field(gt=0)
+    deskewed_height: int = Field(gt=0)
+    processed_width: int = Field(gt=0)
+    processed_height: int = Field(gt=0)
+    rotation_cw_degrees: Literal[0, 90, 180, 270] = 0
+    deskew_angle_degrees: float = 0.0
+    scale_factor: float = Field(default=1.0, gt=0.0)
+
+    @classmethod
+    def identity(cls, width: int, height: int) -> PageCoordinateTransform:
+        """Create an identity coordinate transform for an unmodified page."""
+        return cls(
+            original_width=width,
+            original_height=height,
+            rotated_width=width,
+            rotated_height=height,
+            deskewed_width=width,
+            deskewed_height=height,
+            processed_width=width,
+            processed_height=height,
+        )
+
+    def _rotate_cw_point(self, x: float, y: float) -> tuple[float, float]:
+        w0 = float(self.original_width)
+        h0 = float(self.original_height)
+        if self.rotation_cw_degrees == 0:
+            return (x, y)
+        if self.rotation_cw_degrees == 90:
+            return (h0 - y, x)
+        if self.rotation_cw_degrees == 180:
+            return (w0 - x, h0 - y)
+        return (y, w0 - x)
+
+    def _inverse_rotate_cw_point(self, x1: float, y1: float) -> tuple[float, float]:
+        w0 = float(self.original_width)
+        h0 = float(self.original_height)
+        if self.rotation_cw_degrees == 0:
+            return (x1, y1)
+        if self.rotation_cw_degrees == 90:
+            return (y1, h0 - x1)
+        if self.rotation_cw_degrees == 180:
+            return (w0 - x1, h0 - y1)
+        return (w0 - y1, x1)
+
+    def _deskew_forward(self, x1: float, y1: float) -> tuple[float, float]:
+        if abs(self.deskew_angle_degrees) < 1e-9:
+            return (x1, y1)
+        rad = math.radians(self.deskew_angle_degrees)
+        c, s = math.cos(rad), math.sin(rad)
+        dx = x1 - self.rotated_width / 2.0
+        dy = y1 - self.rotated_height / 2.0
+        return (
+            self.deskewed_width / 2.0 + dx * c + dy * s,
+            self.deskewed_height / 2.0 - dx * s + dy * c,
+        )
+
+    def _deskew_inverse(self, x2: float, y2: float) -> tuple[float, float]:
+        if abs(self.deskew_angle_degrees) < 1e-9:
+            return (x2, y2)
+        rad = math.radians(self.deskew_angle_degrees)
+        c, s = math.cos(rad), math.sin(rad)
+        dx = x2 - self.deskewed_width / 2.0
+        dy = y2 - self.deskewed_height / 2.0
+        return (
+            self.rotated_width / 2.0 + dx * c - dy * s,
+            self.rotated_height / 2.0 + dx * s + dy * c,
+        )
+
+    def map_original_point_to_processed(self, x: float, y: float) -> tuple[float, float]:
+        """Map a point from original page coordinates into processed page coordinates."""
+        x1, y1 = self._rotate_cw_point(x, y)
+        x2, y2 = self._deskew_forward(x1, y1)
+        sx = self.processed_width / self.deskewed_width
+        sy = self.processed_height / self.deskewed_height
+        return (x2 * sx, y2 * sy)
+
+    def map_processed_point_to_original(self, x: float, y: float) -> tuple[float, float]:
+        """Map a point from processed page coordinates back to original page coordinates."""
+        sx = self.processed_width / self.deskewed_width
+        sy = self.processed_height / self.deskewed_height
+        x2, y2 = x / sx, y / sy
+        x1, y1 = self._deskew_inverse(x2, y2)
+        return self._inverse_rotate_cw_point(x1, y1)
+
+    def map_processed_bbox_to_original(
+        self, bbox: Sequence[float]
+    ) -> tuple[float, float, float, float]:
+        """Map a processed-page bbox [x1, y1, x2, y2] back into clamped original coordinates."""
+        mapped = [
+            self.map_processed_point_to_original(px, py) for px, py in _bbox_corners(bbox)
+        ]
+        xs = [pt[0] for pt in mapped]
+        ys = [pt[1] for pt in mapped]
+        w0 = float(self.original_width)
+        h0 = float(self.original_height)
+        return (
+            round(_clamp(min(xs), 0.0, w0), 2),
+            round(_clamp(min(ys), 0.0, h0), 2),
+            round(_clamp(max(xs), 0.0, w0), 2),
+            round(_clamp(max(ys), 0.0, h0), 2),
+        )
+
+    def map_original_bbox_to_processed(
+        self, bbox: Sequence[float]
+    ) -> tuple[float, float, float, float]:
+        """Map an original-page bbox [x1, y1, x2, y2] into clamped processed coordinates."""
+        mapped = [
+            self.map_original_point_to_processed(px, py) for px, py in _bbox_corners(bbox)
+        ]
+        xs = [pt[0] for pt in mapped]
+        ys = [pt[1] for pt in mapped]
+        wp = float(self.processed_width)
+        hp = float(self.processed_height)
+        return (
+            round(_clamp(min(xs), 0.0, wp), 2),
+            round(_clamp(min(ys), 0.0, hp), 2),
+            round(_clamp(max(xs), 0.0, wp), 2),
+            round(_clamp(max(ys), 0.0, hp), 2),
+        )
+
+
+class ImageQualityMetrics(BaseModel):
+    """Measured resolution, contrast, and illumination shadow metrics for a page image."""
+
+    model_config = ConfigDict(frozen=True)
+
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    min_edge: int = Field(gt=0)
+    max_edge: int = Field(gt=0)
+    background_luminance: float
+    foreground_luminance: float
+    fg_bg_contrast: float
+    shadow_range: float
+    is_low_resolution: bool
+    is_low_contrast: bool
+    has_shadow: bool
+
+
+class PagePreprocessingMetadata(BaseModel):
+    """Recorded Layer 1 image quality routing actions and coordinate transform for a page."""
+
+    model_config = ConfigDict(frozen=True)
+
+    enhancement_enabled: bool = False
+    rotation_cw_degrees: Literal[0, 90, 180, 270] = 0
+    deskew_angle_degrees: float = 0.0
+    scale_factor: float = Field(default=1.0, gt=0.0)
+    shadow_removal_applied: bool = False
+    clahe_applied: bool = False
+    operations_applied: tuple[str, ...] = ()
+    quality_metrics: ImageQualityMetrics | None = None
+    coordinate_transform: PageCoordinateTransform
+
+
+class TableRegion(BaseModel):
+    """Detected table area within a page, defined by its bounding box and crop dimensions."""
+
+    model_config = ConfigDict(frozen=True)
+
+    region_id: str
+    bbox: tuple[float, float, float, float]
+    original_page_bbox: tuple[float, float, float, float]
+    crop_width: int = Field(gt=0)
+    crop_height: int = Field(gt=0)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    detection_method: str
+
+    def map_region_point_to_processed(self, x: float, y: float) -> tuple[float, float]:
+        """Map a point in cropped TableRegion coordinates to processed page coordinates."""
+        cx = _clamp(float(x), 0.0, float(self.crop_width))
+        cy = _clamp(float(y), 0.0, float(self.crop_height))
+        return (self.bbox[0] + cx, self.bbox[1] + cy)
+
+    def map_region_bbox_to_processed(
+        self, bbox: Sequence[float]
+    ) -> tuple[float, float, float, float]:
+        """Map a bbox in cropped TableRegion coordinates to processed page coordinates."""
+        if len(bbox) != 4:
+            raise ValueError(f"Expected bbox of length 4, got {len(bbox)}")
+        x1, y1 = self.map_region_point_to_processed(bbox[0], bbox[1])
+        x2, y2 = self.map_region_point_to_processed(bbox[2], bbox[3])
+        return (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+
+    def map_region_point_to_original(
+        self, x: float, y: float, transform: PageCoordinateTransform
+    ) -> tuple[float, float]:
+        """Map a point in cropped TableRegion coordinates back to original page coordinates."""
+        px, py = self.map_region_point_to_processed(x, y)
+        return transform.map_processed_point_to_original(px, py)
+
+    def map_region_bbox_to_original(
+        self, bbox: Sequence[float], transform: PageCoordinateTransform
+    ) -> tuple[float, float, float, float]:
+        """Map a bbox in cropped TableRegion coordinates back to original page coordinates."""
+        proc_bbox = self.map_region_bbox_to_processed(bbox)
+        return transform.map_processed_bbox_to_original(proc_bbox)
+
+
 class TableGrid(BaseModel):
     """Structured grid representation of a single table on a page."""
 
@@ -136,6 +357,8 @@ class TableGrid(BaseModel):
     col_count: int = Field(ge=0)
     header_row_count: int = Field(default=1, ge=0)
     cells: list[TableCell] = Field(default_factory=list)
+    region_id: str | None = None
+    region_bbox: list[float] | None = None
 
 
 class PageArtifact(BaseModel):
@@ -153,6 +376,9 @@ class PageArtifact(BaseModel):
     model_id: str
     prompt_hash: str
     render_dpi: int | None = None
+    preprocessing_hash: str | None = None
+    preprocessing: PagePreprocessingMetadata | None = None
+    table_regions: list[TableRegion] = Field(default_factory=list)
 
 
 class QuestionResult(BaseModel):

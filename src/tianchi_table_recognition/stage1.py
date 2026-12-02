@@ -7,18 +7,30 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
+from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
 from tianchi_table_recognition.gateway import EncodedImage, ModelGateway
+from tianchi_table_recognition.image_quality import (
+    ImageEnhancementConfig,
+    ProcessedPageImage,
+    encode_pil_image,
+    preprocess_page_image,
+)
 from tianchi_table_recognition.io_utils import atomic_write_text
+from tianchi_table_recognition.layout import LayoutAnalysisConfig, detect_table_regions
 from tianchi_table_recognition.models import (
     ModelRole,
     PageArtifact,
+    PageCoordinateTransform,
+    PagePreprocessingMetadata,
     Question,
     SourceDocumentRef,
+    TableCell,
     TableGrid,
+    TableRegion,
     TriageMode,
 )
 from tianchi_table_recognition.preprocessing import (
@@ -59,6 +71,48 @@ class _RawPagePayload(BaseModel):
     tables: list[TableGrid] = Field(default_factory=list)
 
 
+STAGE1_ENHANCED_VERSION = "2.0"
+
+
+class Stage1PreprocessingOptions(BaseModel):
+    """Opt-in Layer 1 enhancement and Layer 2 TableRegion layout cropping options."""
+
+    model_config = ConfigDict(frozen=True)
+
+    enable_image_enhancement: bool = False
+    enable_table_region_crop: bool = False
+    enhancement: ImageEnhancementConfig = Field(default_factory=ImageEnhancementConfig)
+    layout: LayoutAnalysisConfig = Field(default_factory=LayoutAnalysisConfig)
+
+    @property
+    def is_enabled(self) -> bool:
+        """Return True if either Layer 1 enhancement or Layer 2 cropping is enabled."""
+        return self.enable_image_enhancement or self.enable_table_region_crop
+
+    def effective_stage_version(self, base_version: str) -> str:
+        """Return isolated stage version when Layer 1 or Layer 2 preprocessing is active."""
+        if not self.is_enabled:
+            return base_version
+        if base_version == "1.0":
+            return STAGE1_ENHANCED_VERSION
+        return f"{base_version}+v2"
+
+    def cache_fingerprint(self) -> str | None:
+        """Compute deterministic parameter hash isolating Stage 1 cache entries."""
+        if not self.is_enabled:
+            return None
+        payload: dict[str, Any] = {
+            "enable_image_enhancement": self.enable_image_enhancement,
+            "enable_table_region_crop": self.enable_table_region_crop,
+        }
+        if self.enable_image_enhancement:
+            payload["enhancement"] = self.enhancement.model_dump(mode="json")
+        if self.enable_table_region_crop:
+            payload["layout"] = self.layout.model_dump(mode="json")
+        raw = json.dumps(payload, sort_keys=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 @dataclass(frozen=True)
 class CacheKey:
     """Deterministic cache key isolating Stage 1 artifacts by content, model, and prompt."""
@@ -70,23 +124,23 @@ class CacheKey:
     prompt_hash: str
     page_index: int = 0
     render_dpi: int | None = None
+    preprocessing_hash: str | None = None
 
     def digest(self) -> str:
         """Compute deterministic SHA-256 hex digest of all key components."""
-        payload = json.dumps(
-            {
-                "document_hash": self.document_hash,
-                "stage": self.stage,
-                "stage_version": self.stage_version,
-                "model_id": self.model_id,
-                "prompt_hash": self.prompt_hash,
-                "page_index": self.page_index,
-                "render_dpi": self.render_dpi,
-            },
-            sort_keys=True,
-        )
+        payload_dict: dict[str, Any] = {
+            "document_hash": self.document_hash,
+            "stage": self.stage,
+            "stage_version": self.stage_version,
+            "model_id": self.model_id,
+            "prompt_hash": self.prompt_hash,
+            "page_index": self.page_index,
+            "render_dpi": self.render_dpi,
+        }
+        if self.preprocessing_hash is not None:
+            payload_dict["preprocessing_hash"] = self.preprocessing_hash
+        payload = json.dumps(payload_dict, sort_keys=True)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
 
     def matches(self, artifact: PageArtifact) -> bool:
         """Return True if artifact metadata matches every component of this key."""
@@ -98,6 +152,7 @@ class CacheKey:
             and artifact.prompt_hash == self.prompt_hash
             and artifact.page_index == self.page_index
             and artifact.render_dpi == self.render_dpi
+            and artifact.preprocessing_hash == self.preprocessing_hash
         )
 
 
@@ -245,6 +300,142 @@ class DocumentExtractionResult(BaseModel):
     candidate_pages: tuple[int, ...]
 
 
+def _remap_cells_with_transform(
+    cells: Sequence[TableCell],
+    transform: PageCoordinateTransform,
+    *,
+    region: TableRegion | None = None,
+) -> list[TableCell]:
+    remapped: list[TableCell] = []
+    for cell in cells:
+        if cell.bbox is not None and len(cell.bbox) == 4:
+            if region is not None:
+                orig_bbox = region.map_region_bbox_to_original(cell.bbox, transform)
+            else:
+                orig_bbox = transform.map_processed_bbox_to_original(cell.bbox)
+            remapped.append(cell.model_copy(update={"bbox": list(orig_bbox)}))
+        else:
+            remapped.append(cell)
+    return remapped
+
+
+def _extract_preprocessed_page(
+    *,
+    doc_ref: SourceDocumentRef,
+    prepared: PreparedPage,
+    extractor: PageExtractor,
+    model_id: str,
+    stage_version: str,
+    prep_hash: str | None,
+    options: Stage1PreprocessingOptions,
+) -> PageArtifact:
+    with Image.open(prepared.image_path) as raw_img:
+        orig_rgb = raw_img.convert("RGB")
+        orig_w, orig_h = orig_rgb.size
+        if options.enable_image_enhancement:
+            processed = preprocess_page_image(orig_rgb, config=options.enhancement)
+        else:
+            identity_tx = PageCoordinateTransform.identity(orig_w, orig_h)
+            processed = ProcessedPageImage(
+                image=orig_rgb,
+                metadata=PagePreprocessingMetadata(
+                    enhancement_enabled=False,
+                    coordinate_transform=identity_tx,
+                ),
+                transform=identity_tx,
+            )
+
+    if options.enable_table_region_crop:
+        detected_regions = detect_table_regions(
+            processed.image,
+            transform=processed.transform,
+            config=options.layout,
+        )
+        merged_tables: list[TableGrid] = []
+        seen_table_ids: set[str] = set()
+        context_parts: list[str] = []
+        seen_context: set[str] = set()
+        resolved_model_id = model_id
+
+        for detected in detected_regions:
+            reg_artifact = extractor.extract_page(
+                document_key=doc_ref.document_key,
+                document_hash=doc_ref.document_hash,
+                image=detected.encoded,
+                page_index=prepared.page_index,
+                render_dpi=prepared.dpi,
+            )
+            if reg_artifact.model_id:
+                resolved_model_id = reg_artifact.model_id
+            ctx_line = reg_artifact.page_context_text.strip()
+            if ctx_line and ctx_line not in seen_context:
+                seen_context.add(ctx_line)
+                context_parts.append(ctx_line)
+
+            for table in reg_artifact.tables:
+                unique_id = table.table_id
+                if unique_id in seen_table_ids:
+                    unique_id = f"{detected.region.region_id}_{table.table_id}"
+                seen_table_ids.add(unique_id)
+                mapped_cells = _remap_cells_with_transform(
+                    table.cells,
+                    processed.transform,
+                    region=detected.region,
+                )
+                merged_tables.append(
+                    table.model_copy(
+                        update={
+                            "table_id": unique_id,
+                            "cells": mapped_cells,
+                            "region_id": detected.region.region_id,
+                            "region_bbox": list(detected.region.original_page_bbox),
+                        }
+                    )
+                )
+
+        return PageArtifact(
+            document_key=doc_ref.document_key,
+            document_hash=doc_ref.document_hash,
+            page_index=prepared.page_index,
+            page_context_text="\n".join(context_parts),
+            tables=merged_tables,
+            stage=extractor.stage,
+            stage_version=stage_version,
+            model_id=resolved_model_id,
+            prompt_hash=extractor.prompt_hash,
+            render_dpi=prepared.dpi,
+            preprocessing_hash=prep_hash,
+            preprocessing=processed.metadata,
+            table_regions=[d.region for d in detected_regions],
+        )
+
+    encoded_proc = encode_pil_image(processed.image)
+    raw_artifact = extractor.extract_page(
+        document_key=doc_ref.document_key,
+        document_hash=doc_ref.document_hash,
+        image=encoded_proc,
+        page_index=prepared.page_index,
+        render_dpi=prepared.dpi,
+    )
+    mapped_tables = [
+        table.model_copy(
+            update={
+                "cells": _remap_cells_with_transform(table.cells, processed.transform),
+            }
+        )
+        for table in raw_artifact.tables
+    ]
+    return raw_artifact.model_copy(
+        update={
+            "tables": mapped_tables,
+            "stage_version": stage_version,
+            "preprocessing_hash": prep_hash,
+            "preprocessing": processed.metadata,
+            "table_regions": [],
+        }
+    )
+
+
 def _extract_or_load_page(
     *,
     doc_ref: SourceDocumentRef,
@@ -253,15 +444,20 @@ def _extract_or_load_page(
     extractor: PageExtractor,
     model_id: str,
     cache_only: bool = False,
+    preprocessing_options: Stage1PreprocessingOptions | None = None,
 ) -> PageArtifact:
+    opts = preprocessing_options or Stage1PreprocessingOptions()
+    stage_version = opts.effective_stage_version(extractor.stage_version)
+    prep_hash = opts.cache_fingerprint()
     key = CacheKey(
         document_hash=doc_ref.document_hash,
         stage=extractor.stage,
-        stage_version=extractor.stage_version,
+        stage_version=stage_version,
         model_id=model_id,
         prompt_hash=extractor.prompt_hash,
         page_index=prepared.page_index,
         render_dpi=prepared.dpi,
+        preprocessing_hash=prep_hash,
     )
     cached = cache.get(key)
     if cached is not None:
@@ -269,17 +465,28 @@ def _extract_or_load_page(
     if cache_only:
         raise Stage1CacheMissError(
             f"Missing cached Stage 1 PageArtifact for {doc_ref.document_key} "
-            f"p{prepared.page_index} (model={model_id})"
+            f"p{prepared.page_index} (model={model_id}, stage_version={stage_version})"
         )
 
-    encoded = encode_prepared_page(prepared)
-    artifact = extractor.extract_page(
-        document_key=doc_ref.document_key,
-        document_hash=doc_ref.document_hash,
-        image=encoded,
-        page_index=prepared.page_index,
-        render_dpi=prepared.dpi,
-    )
+    if opts.is_enabled:
+        artifact = _extract_preprocessed_page(
+            doc_ref=doc_ref,
+            prepared=prepared,
+            extractor=extractor,
+            model_id=model_id,
+            stage_version=stage_version,
+            prep_hash=prep_hash,
+            options=opts,
+        )
+    else:
+        encoded = encode_prepared_page(prepared)
+        artifact = extractor.extract_page(
+            document_key=doc_ref.document_key,
+            document_hash=doc_ref.document_hash,
+            image=encoded,
+            page_index=prepared.page_index,
+            render_dpi=prepared.dpi,
+        )
     cache.put(key, artifact)
     return artifact
 
@@ -296,6 +503,7 @@ def extract_document(
     pdf_triage_page_threshold: int = 8,
     pdf_triage_thumbnail_dpi: int = 72,
     cache_only: bool = False,
+    preprocessing_options: Stage1PreprocessingOptions | None = None,
 ) -> DocumentExtractionResult:
     """Extract and atomically cache page-level PageArtifacts for image or PDF Source Documents."""
     active_store = page_store or OriginalPageStore(cache.cache_dir)
@@ -311,6 +519,7 @@ def extract_document(
             extractor=active_extractor,
             model_id=model_id,
             cache_only=cache_only,
+            preprocessing_options=preprocessing_options,
         )
         return DocumentExtractionResult(
             document_key=doc_ref.document_key,
@@ -361,6 +570,7 @@ def extract_document(
                 extractor=active_extractor,
                 model_id=model_id,
                 cache_only=cache_only,
+                preprocessing_options=preprocessing_options,
             )
         )
 
@@ -380,6 +590,7 @@ def extract_image_document(
     gateway: ModelGateway,
     cache: PageArtifactCache,
     extractor: PageExtractor | None = None,
+    preprocessing_options: Stage1PreprocessingOptions | None = None,
 ) -> PageArtifact:
     """Extract and atomically cache PageArtifact for a single-image Source Document."""
     if doc_ref.media_type == PDF_MEDIA_TYPE:
@@ -391,5 +602,6 @@ def extract_image_document(
         gateway=gateway,
         cache=cache,
         extractor=extractor,
+        preprocessing_options=preprocessing_options,
     )
     return result.artifacts[0]

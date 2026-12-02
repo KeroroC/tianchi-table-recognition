@@ -14,15 +14,21 @@ from tests.fixtures_factory import (
     create_synthetic_image,
     create_synthetic_image_with_exif,
     create_synthetic_scanned_pdf,
+    create_synthetic_table_page,
     create_synthetic_text_pdf,
     write_questions_workbook,
 )
 from tianchi_table_recognition.config import CLIOverrides, load_config
 from tianchi_table_recognition.dataset import load_dataset
 from tianchi_table_recognition.gateway import ModelGateway, TransportRequest, TransportResponse
+from tianchi_table_recognition.image_quality import ImageEnhancementConfig
+from tianchi_table_recognition.layout import LayoutAnalysisConfig
 from tianchi_table_recognition.models import ModelRole, Question
+from tianchi_table_recognition.preprocessing import OriginalPageStore
 from tianchi_table_recognition.stage1 import (
+    STAGE1_ENHANCED_VERSION,
     PageArtifactCache,
+    Stage1PreprocessingOptions,
     VisionPageExtractor,
     extract_document,
     extract_image_document,
@@ -412,3 +418,147 @@ def test_stage1_pdf_cache_invalidates_when_render_dpi_changes(tmp_path: Path) ->
     res_200 = extract_document(doc_ref=doc_ref, gateway=gateway, cache=cache, pdf_render_dpi=200)
     assert res_200.artifacts[0].render_dpi == 200
     assert transport.count_calls(ModelRole.VISION_EXTRACT) == 2
+
+
+def test_stage1_preprocessing_cache_isolation_and_bbox_remapping(tmp_path: Path) -> None:
+    docs_dir = tmp_path / "docs"
+    img_path = docs_dir / "secret_rot_lowres.png"
+    page_spec = create_synthetic_table_page(
+        img_path,
+        width=520,
+        height=400,
+        table_rect=(50, 90, 470, 320),
+        rows=4,
+        cols=3,
+        header_text="HEADER",
+        footer_text="FOOTER",
+        rotate_cw_degrees=90,
+        font_size=12,
+    )
+    source_bytes_before = img_path.read_bytes()
+
+    q_path = write_questions_workbook(
+        tmp_path / "tests.xlsx",
+        [SyntheticQuestionRow("1", "secret_rot_lowres.png", "extract", "Q?", None, "string")],
+    )
+    doc_ref = next(iter(load_dataset(q_path, docs_dir).documents.values()))
+    cache = PageArtifactCache(tmp_path / "work" / "cache")
+    page_store = OriginalPageStore(cache.cache_dir)
+    preserved_before = page_store.preserve_image_document(doc_ref).image_path.read_bytes()
+
+    payload = json.dumps(
+        {
+            "page_context_text": "表格区域上下文",
+            "tables": [
+                {
+                    "table_id": "t1",
+                    "title": "明细表",
+                    "row_count": 2,
+                    "col_count": 2,
+                    "header_row_count": 1,
+                    "cells": [
+                        {"row": 0, "col": 0, "text": "字段", "bbox": [10, 10, 80, 35]},
+                        {"row": 0, "col": 1, "text": "值", "bbox": [80, 10, 150, 35]},
+                        {"row": 1, "col": 0, "text": "A", "bbox": [10, 35, 80, 60]},
+                        {"row": 1, "col": 1, "text": "100", "bbox": [80, 35, 150, 60]},
+                    ],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    transport = FakeModelTransport(role_responses={ModelRole.VISION_EXTRACT: payload})
+    cfg = load_config(env={"TTR_WORK_DIR": str(tmp_path / "work")})
+    gateway = ModelGateway(
+        config=cfg,
+        transport=transport,
+        run_id="r_prep",
+        ledger_path=tmp_path / "work" / "runs" / "r_prep" / "audit.jsonl",
+    )
+
+    # 1. Baseline (stage_version 1.0)
+    art_base = extract_image_document(doc_ref=doc_ref, gateway=gateway, cache=cache)
+    assert art_base.stage_version == "1.0"
+    assert art_base.preprocessing_hash is None
+    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 1
+    assert (transport.requests[0].images[0].width, transport.requests[0].images[0].height) == (
+        400,
+        520,
+    )
+
+    # 2. Enhance-only (stage_version 2.0) -> isolated from baseline
+    opts_enh = Stage1PreprocessingOptions(enable_image_enhancement=True)
+    art_enh = extract_image_document(
+        doc_ref=doc_ref, gateway=gateway, cache=cache, preprocessing_options=opts_enh
+    )
+    assert art_enh.stage_version == STAGE1_ENHANCED_VERSION
+    assert art_enh.preprocessing_hash is not None
+    assert art_enh.preprocessing is not None
+    assert art_enh.preprocessing.rotation_cw_degrees == 270
+    assert art_enh.preprocessing.scale_factor == 2.0
+    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 2
+    assert (transport.requests[1].images[0].width, transport.requests[1].images[0].height) == (
+        1040,
+        800,
+    )
+
+    # 3. Crop-only -> isolated from baseline and enhance-only
+    opts_crop = Stage1PreprocessingOptions(enable_table_region_crop=True)
+    art_crop = extract_image_document(
+        doc_ref=doc_ref, gateway=gateway, cache=cache, preprocessing_options=opts_crop
+    )
+    assert art_crop.stage_version == STAGE1_ENHANCED_VERSION
+    assert art_crop.preprocessing_hash not in (None, art_enh.preprocessing_hash)
+    assert len(art_crop.table_regions) >= 1
+    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 3
+
+    # 4. Enhance + Crop -> isolated from all previous variants, remaps region bbox -> original
+    opts_both = Stage1PreprocessingOptions(
+        enable_image_enhancement=True,
+        enable_table_region_crop=True,
+    )
+    art_both = extract_image_document(
+        doc_ref=doc_ref, gateway=gateway, cache=cache, preprocessing_options=opts_both
+    )
+    assert art_both.stage_version == STAGE1_ENHANCED_VERSION
+    assert len(art_both.table_regions) == 1
+    reg = art_both.table_regions[0]
+    assert reg.crop_width < 1040 and reg.crop_height < 800
+    assert art_both.tables[0].region_id == reg.region_id
+    assert art_both.tables[0].region_bbox == list(reg.original_page_bbox)
+    ox1, oy1, ox2, oy2 = reg.original_page_bbox
+    tx1, ty1, tx2, ty2 = page_spec.original_table_rects[0]
+    assert ox1 <= tx1 + 1.0 and oy1 <= ty1 + 1.0
+    assert ox2 >= tx2 - 1.0 and oy2 >= ty2 - 1.0
+    cell_bbox = art_both.tables[0].cells[0].bbox
+    assert cell_bbox is not None
+    assert ox1 <= cell_bbox[0] < cell_bbox[2] <= ox2
+    assert oy1 <= cell_bbox[1] < cell_bbox[3] <= oy2
+    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 4
+
+    # 5. Repeat Enhance + Crop hits cache with 0 new calls
+    art_both_cached = extract_image_document(
+        doc_ref=doc_ref, gateway=gateway, cache=cache, preprocessing_options=opts_both
+    )
+    assert art_both_cached == art_both
+    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 4
+
+    # 6. Changing preprocessing/layout parameters invalidates cache strictly
+    opts_tweaked = Stage1PreprocessingOptions(
+        enable_image_enhancement=True,
+        enable_table_region_crop=True,
+        enhancement=ImageEnhancementConfig(clahe_clip_limit=3.5),
+        layout=LayoutAnalysisConfig(margin_px=20),
+    )
+    art_tweaked = extract_image_document(
+        doc_ref=doc_ref, gateway=gateway, cache=cache, preprocessing_options=opts_tweaked
+    )
+    assert art_tweaked.preprocessing_hash != art_both.preprocessing_hash
+    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 5
+
+    # Original file and preserved PNG on disk remain byte-for-byte untouched
+    assert img_path.read_bytes() == source_bytes_before
+    assert page_store.preserve_image_document(doc_ref).image_path.read_bytes() == preserved_before
+    cache_files = list((tmp_path / "work" / "cache" / "page_artifacts").glob("*.json"))
+    assert len(cache_files) == 5
+

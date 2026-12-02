@@ -46,6 +46,14 @@ class CLIOverrides(BaseModel):
     retry_max_delay_seconds: float | None = None
     max_cost_cny: float | None = None
     max_calls: int | None = None
+    enable_image_enhancement: bool | None = None
+    enable_table_region_crop: bool | None = None
+    low_res_min_edge: int | None = None
+    low_res_max_edge: int | None = None
+    low_res_upscale_factor: int | None = None
+    clahe_clip_limit: float | None = None
+    clahe_tile_grid_size: int | None = None
+    table_region_margin_px: int | None = None
 
 
 class AppConfig(BaseModel):
@@ -71,6 +79,14 @@ class AppConfig(BaseModel):
     retry_max_delay_seconds: float = Field(default=16.0, ge=0.0)
     max_cost_cny: float | None = Field(default=None, ge=0.0)
     max_calls: int | None = Field(default=None, ge=0)
+    enable_image_enhancement: bool = False
+    enable_table_region_crop: bool = False
+    low_res_min_edge: int = Field(default=900, ge=64)
+    low_res_max_edge: int = Field(default=1400, ge=64)
+    low_res_upscale_factor: int = Field(default=2, ge=1, le=4)
+    clahe_clip_limit: float = Field(default=2.0, gt=0.0)
+    clahe_tile_grid_size: int = Field(default=8, ge=2, le=32)
+    table_region_margin_px: int = Field(default=12, ge=0, le=128)
 
     def resolve_dataset_path(self, raw_path: Path) -> Path:
         """Resolve a relative dataset path against dataset_dir if configured."""
@@ -110,6 +126,15 @@ def _load_toml(path: Path) -> dict[str, Any]:
         return tomllib.load(fh)
 
 
+def _parse_bool_env(raw: str, env_key: str) -> bool:
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean value {raw!r} for environment variable {env_key}.")
+
+
 def _apply_env(
     values: dict[str, Any],
     model_roles: dict[ModelRole, str],
@@ -145,6 +170,11 @@ def _apply_env(
         "TTR_MAX_CONCURRENCY": "max_concurrency",
         "TTR_MAX_RETRIES": "max_retries",
         "TTR_MAX_CALLS": "max_calls",
+        "TTR_LOW_RES_MIN_EDGE": "low_res_min_edge",
+        "TTR_LOW_RES_MAX_EDGE": "low_res_max_edge",
+        "TTR_LOW_RES_UPSCALE_FACTOR": "low_res_upscale_factor",
+        "TTR_CLAHE_TILE_GRID_SIZE": "clahe_tile_grid_size",
+        "TTR_TABLE_REGION_MARGIN_PX": "table_region_margin_px",
     }
     for env_key, target_key in int_keys.items():
         if raw := env_map.get(env_key):
@@ -154,10 +184,19 @@ def _apply_env(
         "TTR_RETRY_BASE_DELAY_SECONDS": "retry_base_delay_seconds",
         "TTR_RETRY_MAX_DELAY_SECONDS": "retry_max_delay_seconds",
         "TTR_MAX_COST_CNY": "max_cost_cny",
+        "TTR_CLAHE_CLIP_LIMIT": "clahe_clip_limit",
     }
     for env_key, target_key in float_keys.items():
         if raw := env_map.get(env_key):
             values[target_key] = float(raw)
+
+    bool_keys = {
+        "TTR_ENABLE_IMAGE_ENHANCEMENT": "enable_image_enhancement",
+        "TTR_ENABLE_TABLE_REGION_CROP": "enable_table_region_crop",
+    }
+    for env_key, target_key in bool_keys.items():
+        if env_key in env_map and env_map[env_key].strip() != "":
+            values[target_key] = _parse_bool_env(env_map[env_key], env_key)
 
 
 def _apply_cli(
@@ -180,6 +219,14 @@ def _apply_cli(
         ("retry_max_delay_seconds", cli.retry_max_delay_seconds),
         ("max_cost_cny", cli.max_cost_cny),
         ("max_calls", cli.max_calls),
+        ("enable_image_enhancement", cli.enable_image_enhancement),
+        ("enable_table_region_crop", cli.enable_table_region_crop),
+        ("low_res_min_edge", cli.low_res_min_edge),
+        ("low_res_max_edge", cli.low_res_max_edge),
+        ("low_res_upscale_factor", cli.low_res_upscale_factor),
+        ("clahe_clip_limit", cli.clahe_clip_limit),
+        ("clahe_tile_grid_size", cli.clahe_tile_grid_size),
+        ("table_region_margin_px", cli.table_region_margin_px),
     ]
     for target_key, val in cli_map:
         if val is not None:
@@ -219,6 +266,14 @@ def load_config(
         "max_cost_cny": raw.get("max_cost_cny"),
         "max_calls": raw.get("max_calls"),
         "api_key": None,
+        "enable_image_enhancement": bool(raw.get("enable_image_enhancement", False)),
+        "enable_table_region_crop": bool(raw.get("enable_table_region_crop", False)),
+        "low_res_min_edge": raw.get("low_res_min_edge", 900),
+        "low_res_max_edge": raw.get("low_res_max_edge", 1400),
+        "low_res_upscale_factor": raw.get("low_res_upscale_factor", 2),
+        "clahe_clip_limit": raw.get("clahe_clip_limit", 2.0),
+        "clahe_tile_grid_size": raw.get("clahe_tile_grid_size", 8),
+        "table_region_margin_px": raw.get("table_region_margin_px", 12),
     }
 
     raw_roles = raw.get("model_roles", {})
@@ -257,4 +312,12 @@ def load_config(
         retry_max_delay_seconds=float(values["retry_max_delay_seconds"]),
         max_cost_cny=float(values["max_cost_cny"]) if values["max_cost_cny"] is not None else None,
         max_calls=int(values["max_calls"]) if values["max_calls"] is not None else None,
+        enable_image_enhancement=bool(values["enable_image_enhancement"]),
+        enable_table_region_crop=bool(values["enable_table_region_crop"]),
+        low_res_min_edge=int(values["low_res_min_edge"]),
+        low_res_max_edge=int(values["low_res_max_edge"]),
+        low_res_upscale_factor=int(values["low_res_upscale_factor"]),
+        clahe_clip_limit=float(values["clahe_clip_limit"]),
+        clahe_tile_grid_size=int(values["clahe_tile_grid_size"]),
+        table_region_margin_px=int(values["table_region_margin_px"]),
     )

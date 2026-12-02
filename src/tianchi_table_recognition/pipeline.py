@@ -21,6 +21,8 @@ from tianchi_table_recognition.gateway import (
     ModelGateway,
     ModelTransport,
 )
+from tianchi_table_recognition.image_quality import ImageEnhancementConfig
+from tianchi_table_recognition.layout import LayoutAnalysisConfig
 from tianchi_table_recognition.models import (
     Question,
     QuestionResult,
@@ -45,6 +47,7 @@ from tianchi_table_recognition.run_store import (
 from tianchi_table_recognition.stage1 import (
     DocumentExtractionResult,
     PageArtifactCache,
+    Stage1PreprocessingOptions,
     VisionPageExtractor,
     extract_document,
 )
@@ -445,6 +448,23 @@ def run_pipeline(
     extractor = VisionPageExtractor(gateway=gateway)
     validator = AnswerValidator(gateway=gateway)
     solver = Stage2Router(gateway=gateway, validator=validator)
+    preprocessing_options = Stage1PreprocessingOptions(
+        enable_image_enhancement=config.enable_image_enhancement,
+        enable_table_region_crop=config.enable_table_region_crop,
+        enhancement=ImageEnhancementConfig(
+            low_res_min_edge=config.low_res_min_edge,
+            low_res_max_edge=config.low_res_max_edge,
+            upscale_factor=config.low_res_upscale_factor,
+            clahe_clip_limit=config.clahe_clip_limit,
+            clahe_tile_grid_size=config.clahe_tile_grid_size,
+        ),
+        layout=LayoutAnalysisConfig(margin_px=config.table_region_margin_px),
+    )
+    run_meta["stage1_options"] = {
+        "enable_image_enhancement": preprocessing_options.enable_image_enhancement,
+        "enable_table_region_crop": preprocessing_options.enable_table_region_crop,
+        "preprocessing_hash": preprocessing_options.cache_fingerprint(),
+    }
 
     questions_by_doc: dict[str, list[Question]] = {}
     for question in loaded.questions:
@@ -472,6 +492,7 @@ def run_pipeline(
             pdf_triage_page_threshold=config.pdf_triage_page_threshold,
             pdf_triage_thumbnail_dpi=config.pdf_triage_thumbnail_dpi,
             cache_only=(stage == RunStage.STAGE2),
+            preprocessing_options=preprocessing_options,
         )
 
     def _on_stage1_ok(doc_ref: SourceDocumentRef, res: DocumentExtractionResult) -> None:
@@ -496,6 +517,11 @@ def run_pipeline(
             "page_count": res.page_count,
             "triage_mode": res.triage_mode,
             "extracted_pages": list(res.candidate_pages),
+            "table_region_count": sum(len(a.table_regions) for a in res.artifacts),
+            "preprocessing_operations": [
+                list(a.preprocessing.operations_applied) if a.preprocessing else []
+                for a in res.artifacts
+            ],
         }
         for key, res in extractions_by_doc.items()
     }
