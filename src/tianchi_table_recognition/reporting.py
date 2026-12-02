@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -184,51 +185,68 @@ def _is_strictly_valid(result: QuestionResult, errors: list[str]) -> bool:
     return result.status == "ok" and result.answer is not None and not errors
 
 
-def _parse_local_rerecognition(raw: Any) -> LocalRerecognitionMetrics:
+def _parse_rate_slot[ModelT: BaseModel](
+    raw: Any,
+    model_cls: type[ModelT],
+    *,
+    num_field: str,
+    denom_field: str,
+    rate_field: str,
+) -> ModelT:
     if not isinstance(raw, Mapping):
-        return LocalRerecognitionMetrics()
-    metrics = LocalRerecognitionMetrics.model_validate(dict(raw))
+        return model_cls()
+    metrics = model_cls.model_validate(dict(raw))
+    numerator = getattr(metrics, num_field)
+    denominator = getattr(metrics, denom_field)
     if (
-        metrics.trigger_rate is None
-        and metrics.evaluated_count is not None
-        and metrics.evaluated_count > 0
-        and metrics.triggered_count is not None
+        getattr(metrics, rate_field) is None
+        and denominator is not None
+        and denominator > 0
+        and numerator is not None
     ):
-        return metrics.model_copy(
-            update={"trigger_rate": _safe_rate(metrics.triggered_count, metrics.evaluated_count)}
-        )
+        return metrics.model_copy(update={rate_field: _safe_rate(numerator, denominator)})
     return metrics
+
+
+def _parse_local_rerecognition(raw: Any) -> LocalRerecognitionMetrics:
+    return _parse_rate_slot(
+        raw,
+        LocalRerecognitionMetrics,
+        num_field="triggered_count",
+        denom_field="evaluated_count",
+        rate_field="trigger_rate",
+    )
 
 
 def _parse_subtotal_check(raw: Any) -> SubtotalCheckMetrics:
-    if not isinstance(raw, Mapping):
-        return SubtotalCheckMetrics()
-    metrics = SubtotalCheckMetrics.model_validate(dict(raw))
-    if (
-        metrics.pass_rate is None
-        and metrics.checked_count is not None
-        and metrics.checked_count > 0
-        and metrics.passed_count is not None
-    ):
-        return metrics.model_copy(
-            update={"pass_rate": _safe_rate(metrics.passed_count, metrics.checked_count)}
-        )
-    return metrics
+    return _parse_rate_slot(
+        raw,
+        SubtotalCheckMetrics,
+        num_field="passed_count",
+        denom_field="checked_count",
+        rate_field="pass_rate",
+    )
+
+
+@dataclass
+class _RoleUsageAccumulator:
+    model_ids: set[str]
+    calls: int = 0
+    ok_calls: int = 0
+    error_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost_cny: float = 0.0
+
+    @classmethod
+    def create(cls) -> _RoleUsageAccumulator:
+        return cls(model_ids=set())
 
 
 def _aggregate_token_usage(ledger_entries: list[dict[str, Any]]) -> TokenUsageSummary:
-    role_acc: dict[str, dict[str, Any]] = {
-        role.value: {
-            "model_ids": set(),
-            "calls": 0,
-            "ok_calls": 0,
-            "error_calls": 0,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-            "estimated_cost_cny": 0.0,
-        }
-        for role in ModelRole
+    role_acc: dict[str, _RoleUsageAccumulator] = {
+        role.value: _RoleUsageAccumulator.create() for role in ModelRole
     }
 
     total_calls = 0
@@ -241,22 +259,14 @@ def _aggregate_token_usage(ledger_entries: list[dict[str, Any]]) -> TokenUsageSu
 
     for entry in ledger_entries:
         role_raw = str(entry.get("model_role") or "unknown")
-        bucket = role_acc.setdefault(
-            role_raw,
-            {
-                "model_ids": set(),
-                "calls": 0,
-                "ok_calls": 0,
-                "error_calls": 0,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-                "estimated_cost_cny": 0.0,
-            },
-        )
+        bucket = role_acc.get(role_raw)
+        if bucket is None:
+            bucket = _RoleUsageAccumulator.create()
+            role_acc[role_raw] = bucket
+
         model_id = entry.get("model_id")
         if isinstance(model_id, str) and model_id:
-            bucket["model_ids"].add(model_id)
+            bucket.model_ids.add(model_id)
 
         prompt_tok = int(entry.get("prompt_tokens") or 0)
         completion_tok = int(entry.get("completion_tokens") or 0)
@@ -266,19 +276,19 @@ def _aggregate_token_usage(ledger_entries: list[dict[str, Any]]) -> TokenUsageSu
         cost_cny = float(entry.get("estimated_cost_cny") or 0.0)
         is_ok = str(entry.get("status") or "ok") == "ok"
 
-        bucket["calls"] += 1
+        bucket.calls += 1
         total_calls += 1
         if is_ok:
-            bucket["ok_calls"] += 1
+            bucket.ok_calls += 1
             ok_calls += 1
         else:
-            bucket["error_calls"] += 1
+            bucket.error_calls += 1
             error_calls += 1
 
-        bucket["prompt_tokens"] += prompt_tok
-        bucket["completion_tokens"] += completion_tok
-        bucket["total_tokens"] += entry_total_tok
-        bucket["estimated_cost_cny"] += cost_cny
+        bucket.prompt_tokens += prompt_tok
+        bucket.completion_tokens += completion_tok
+        bucket.total_tokens += entry_total_tok
+        bucket.estimated_cost_cny += cost_cny
 
         total_prompt += prompt_tok
         total_completion += completion_tok
@@ -288,14 +298,14 @@ def _aggregate_token_usage(ledger_entries: list[dict[str, Any]]) -> TokenUsageSu
     by_role = {
         role_name: ModelRoleUsage(
             model_role=role_name,
-            model_ids=sorted(data["model_ids"]),
-            calls=data["calls"],
-            ok_calls=data["ok_calls"],
-            error_calls=data["error_calls"],
-            prompt_tokens=data["prompt_tokens"],
-            completion_tokens=data["completion_tokens"],
-            total_tokens=data["total_tokens"],
-            estimated_cost_cny=round(data["estimated_cost_cny"], 8),
+            model_ids=sorted(data.model_ids),
+            calls=data.calls,
+            ok_calls=data.ok_calls,
+            error_calls=data.error_calls,
+            prompt_tokens=data.prompt_tokens,
+            completion_tokens=data.completion_tokens,
+            total_tokens=data.total_tokens,
+            estimated_cost_cny=round(data.estimated_cost_cny, 8),
         )
         for role_name, data in role_acc.items()
     }
@@ -310,6 +320,17 @@ def _aggregate_token_usage(ledger_entries: list[dict[str, Any]]) -> TokenUsageSu
         estimated_cost_cny=round(total_cost, 8),
         by_model_role=by_role,
     )
+
+
+@dataclass
+class _PassFailCounter:
+    total: int = 0
+    valid: int = 0
+
+    def record(self, *, is_valid: bool) -> None:
+        self.total += 1
+        if is_valid:
+            self.valid += 1
 
 
 def build_health_report(store: RunStore) -> HealthReport:
@@ -348,8 +369,12 @@ def build_health_report(store: RunStore) -> HealthReport:
         if isinstance(item, Mapping)
     ]
 
-    format_counts: dict[AnswerFormat, list[int]] = {fmt: [0, 0] for fmt in AnswerFormat}
-    qtype_counts: dict[QuestionType, list[int]] = {qt: [0, 0] for qt in QuestionType}
+    format_counts: dict[AnswerFormat, _PassFailCounter] = {
+        fmt: _PassFailCounter() for fmt in AnswerFormat
+    }
+    qtype_counts: dict[QuestionType, _PassFailCounter] = {
+        qt: _PassFailCounter() for qt in QuestionType
+    }
     failed_questions: list[FailedQuestionItem] = []
     solver_path_counts: dict[str, int] = {}
     fallback_no_python_ids: list[str] = []
@@ -363,15 +388,11 @@ def build_health_report(store: RunStore) -> HealthReport:
         errors = _strict_validation_errors(res)
         valid = _is_strictly_valid(res, errors)
 
-        fmt_bucket = format_counts[res.answer_format]
-        fmt_bucket[0] += 1
-        qt_bucket = qtype_counts[res.question_type]
-        qt_bucket[0] += 1
+        format_counts[res.answer_format].record(is_valid=valid)
+        qtype_counts[res.question_type].record(is_valid=valid)
 
         if valid:
             completed_count += 1
-            fmt_bucket[1] += 1
-            qt_bucket[1] += 1
         else:
             failed_count += 1
             failed_questions.append(
@@ -397,16 +418,20 @@ def build_health_report(store: RunStore) -> HealthReport:
 
     format_validity = {
         fmt.value: FormatValidityStats(
-            total=total,
-            valid=valid,
-            invalid=total - valid,
-            pass_rate=_safe_rate(valid, total),
+            total=ctr.total,
+            valid=ctr.valid,
+            invalid=ctr.total - ctr.valid,
+            pass_rate=_safe_rate(ctr.valid, ctr.total),
         )
-        for fmt, (total, valid) in format_counts.items()
+        for fmt, ctr in format_counts.items()
     }
 
-    json_total = format_counts[AnswerFormat.JSON][0] + format_counts[AnswerFormat.JSON_ARRAY][0]
-    json_valid = format_counts[AnswerFormat.JSON][1] + format_counts[AnswerFormat.JSON_ARRAY][1]
+    json_total = (
+        format_counts[AnswerFormat.JSON].total + format_counts[AnswerFormat.JSON_ARRAY].total
+    )
+    json_valid = (
+        format_counts[AnswerFormat.JSON].valid + format_counts[AnswerFormat.JSON_ARRAY].valid
+    )
     strict_json_validity = FormatValidityStats(
         total=json_total,
         valid=json_valid,
@@ -416,25 +441,20 @@ def build_health_report(store: RunStore) -> HealthReport:
 
     by_question_type = {
         qt.value: QuestionTypeStats(
-            total=total,
-            completed=ok_cnt,
-            failed=total - ok_cnt,
-            completion_rate=_safe_rate(ok_cnt, total),
+            total=ctr.total,
+            completed=ctr.valid,
+            failed=ctr.total - ctr.valid,
+            completion_rate=_safe_rate(ctr.valid, ctr.total),
         )
-        for qt, (total, ok_cnt) in qtype_counts.items()
+        for qt, ctr in qtype_counts.items()
     }
 
-    thinking_question_count = qtype_counts[QuestionType.THINKING][0]
+    thinking_question_count = qtype_counts[QuestionType.THINKING].total
     fallback_count = len(fallback_no_python_ids)
     thinking_denom = max(thinking_question_count, fallback_count)
-    fallback_rate = round(fallback_count / thinking_denom, 6) if thinking_denom > 0 else 0.0
-    fallback_overall_rate = (
-        round(fallback_count / evaluated_count, 6) if evaluated_count > 0 else 0.0
-    )
-
-    completion_rate = (
-        round(completed_count / total_questions, 6) if total_questions > 0 else 0.0
-    )
+    fallback_rate = _safe_rate(fallback_count, thinking_denom) or 0.0
+    fallback_overall_rate = _safe_rate(fallback_count, evaluated_count) or 0.0
+    completion_rate = _safe_rate(completed_count, total_questions) or 0.0
 
     return HealthReport(
         run_id=run_id,
@@ -806,25 +826,40 @@ def _classify_question_diff(
     return AnswerChangeKind.STILL_FAILED
 
 
-def _new_diff_bucket() -> dict[str, int]:
-    return {
-        "total": 0,
-        "unchanged": 0,
-        "changed": 0,
-        "answer_changed": 0,
-        "fixed": 0,
-        "regressed": 0,
-        "still_failed": 0,
-        "added_in_b": 0,
-        "removed_in_b": 0,
-    }
+def _is_material_diff(kind: AnswerChangeKind) -> bool:
+    return kind not in (AnswerChangeKind.UNCHANGED, AnswerChangeKind.STILL_FAILED)
 
 
-def _bump_diff_bucket(bucket: dict[str, int], kind: AnswerChangeKind) -> None:
-    bucket["total"] += 1
-    bucket[kind.value] += 1
-    if kind not in (AnswerChangeKind.UNCHANGED, AnswerChangeKind.STILL_FAILED):
-        bucket["changed"] += 1
+@dataclass
+class _DiffAccumulator:
+    total: int = 0
+    unchanged: int = 0
+    changed: int = 0
+    answer_changed: int = 0
+    fixed: int = 0
+    regressed: int = 0
+    still_failed: int = 0
+    added_in_b: int = 0
+    removed_in_b: int = 0
+
+    def record(self, kind: AnswerChangeKind) -> None:
+        self.total += 1
+        setattr(self, kind.value, getattr(self, kind.value) + 1)
+        if _is_material_diff(kind):
+            self.changed += 1
+
+    def to_summary(self) -> DiffGroupSummary:
+        return DiffGroupSummary(
+            total=self.total,
+            unchanged=self.unchanged,
+            changed=self.changed,
+            answer_changed=self.answer_changed,
+            fixed=self.fixed,
+            regressed=self.regressed,
+            still_failed=self.still_failed,
+            added_in_b=self.added_in_b,
+            removed_in_b=self.removed_in_b,
+        )
 
 
 def compare_runs(store_a: RunStore, store_b: RunStore) -> RunComparison:
@@ -864,10 +899,10 @@ def compare_runs(store_a: RunStore, store_b: RunStore) -> RunComparison:
             ),
         )
 
-    global_bucket = _new_diff_bucket()
-    qtype_buckets: dict[str, dict[str, int]] = {qt.value: _new_diff_bucket() for qt in QuestionType}
-    fmt_buckets: dict[str, dict[str, int]] = {fmt.value: _new_diff_bucket() for fmt in AnswerFormat}
-    doc_buckets: dict[str, dict[str, int]] = {}
+    global_acc = _DiffAccumulator()
+    qtype_accs: dict[str, _DiffAccumulator] = {qt.value: _DiffAccumulator() for qt in QuestionType}
+    fmt_accs: dict[str, _DiffAccumulator] = {fmt.value: _DiffAccumulator() for fmt in AnswerFormat}
+    doc_accs: dict[str, _DiffAccumulator] = {}
     diffs: list[QuestionAnswerDiff] = []
 
     for qid in sorted(set(results_a) | set(results_b)):
@@ -877,13 +912,12 @@ def compare_runs(store_a: RunStore, store_b: RunStore) -> RunComparison:
         assert ref is not None
 
         kind = _classify_question_diff(res_a, res_b)
-        _bump_diff_bucket(global_bucket, kind)
-        _bump_diff_bucket(qtype_buckets[ref.question_type.value], kind)
-        _bump_diff_bucket(fmt_buckets[ref.answer_format.value], kind)
-        doc_bucket = doc_buckets.setdefault(ref.document_key, _new_diff_bucket())
-        _bump_diff_bucket(doc_bucket, kind)
+        global_acc.record(kind)
+        qtype_accs[ref.question_type.value].record(kind)
+        fmt_accs[ref.answer_format.value].record(kind)
+        doc_accs.setdefault(ref.document_key, _DiffAccumulator()).record(kind)
 
-        if kind not in (AnswerChangeKind.UNCHANGED, AnswerChangeKind.STILL_FAILED):
+        if _is_material_diff(kind):
             diffs.append(
                 QuestionAnswerDiff(
                     question_id=qid,
@@ -939,10 +973,10 @@ def compare_runs(store_a: RunStore, store_b: RunStore) -> RunComparison:
             report_a.token_usage.estimated_cost_cny, report_b.token_usage.estimated_cost_cny
         ),
         by_model_role=by_model_role,
-        summary=DiffGroupSummary(**global_bucket),
-        by_question_type={k: DiffGroupSummary(**v) for k, v in qtype_buckets.items()},
-        by_answer_format={k: DiffGroupSummary(**v) for k, v in fmt_buckets.items()},
-        by_document_key={k: DiffGroupSummary(**doc_buckets[k]) for k in sorted(doc_buckets)},
+        summary=global_acc.to_summary(),
+        by_question_type={k: acc.to_summary() for k, acc in qtype_accs.items()},
+        by_answer_format={k: acc.to_summary() for k, acc in fmt_accs.items()},
+        by_document_key={k: doc_accs[k].to_summary() for k in sorted(doc_accs)},
         diffs=diffs,
     )
 

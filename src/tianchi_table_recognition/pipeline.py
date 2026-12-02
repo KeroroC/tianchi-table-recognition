@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -279,6 +280,14 @@ def _build_summary(
     )
 
 
+@dataclass(frozen=True)
+class _FinalizedRunState:
+    succeeded_count: int
+    failed_count: int
+    pending_count: int
+    report_paths: HealthReportPaths
+
+
 def _finalize_run_state(
     *,
     store: RunStore,
@@ -288,7 +297,7 @@ def _finalize_run_state(
     gateway: ModelGateway,
     status: RunStatus,
     budget_error: BudgetExceededError | None,
-) -> tuple[int, int, int, HealthReportPaths]:
+) -> _FinalizedRunState:
     ordered_ids = [q.id for q in questions]
     store.flush_results(results_by_id, ordered_ids=ordered_ids)
 
@@ -330,7 +339,12 @@ def _finalize_run_state(
     run_meta["pending_question_ids"] = pending_ids
     store.save_meta(run_meta)
     report_paths = write_health_reports(store)
-    return succeeded_count, failed_count, len(pending_ids), report_paths
+    return _FinalizedRunState(
+        succeeded_count=succeeded_count,
+        failed_count=failed_count,
+        pending_count=len(pending_ids),
+        report_paths=report_paths,
+    )
 
 
 def run_pipeline(
@@ -490,7 +504,7 @@ def run_pipeline(
 
     if interrupted or budget_error is not None:
         halt_status = RunStatus.INTERRUPTED if interrupted else RunStatus.BUDGET_EXCEEDED
-        succeeded_count, failed_count, pending_count, report_paths = _finalize_run_state(
+        finalized = _finalize_run_state(
             store=store,
             run_meta=run_meta,
             results_by_id=results_by_id,
@@ -505,14 +519,14 @@ def run_pipeline(
             status=halt_status,
             stage=stage,
             total_questions=len(loaded.questions),
-            succeeded_count=succeeded_count,
-            failed_count=failed_count,
+            succeeded_count=finalized.succeeded_count,
+            failed_count=finalized.failed_count,
             skipped_count=skipped_count,
-            pending_count=pending_count,
+            pending_count=finalized.pending_count,
             warnings_count=len(loaded.warnings),
             gateway=gateway,
             budget_error=budget_error,
-            report_paths=report_paths,
+            report_paths=finalized.report_paths,
         )
 
     if stage == RunStage.STAGE1:
@@ -591,7 +605,7 @@ def run_pipeline(
     else:
         final_status = RunStatus.COMPLETED
 
-    succeeded_count, failed_count, pending_count, report_paths = _finalize_run_state(
+    finalized = _finalize_run_state(
         store=store,
         run_meta=run_meta,
         results_by_id=results_by_id,
@@ -617,15 +631,15 @@ def run_pipeline(
         status=final_status,
         stage=stage,
         total_questions=len(loaded.questions),
-        succeeded_count=succeeded_count,
-        failed_count=failed_count,
+        succeeded_count=finalized.succeeded_count,
+        failed_count=finalized.failed_count,
         skipped_count=skipped_count,
-        pending_count=pending_count,
+        pending_count=finalized.pending_count,
         warnings_count=len(loaded.warnings),
         gateway=gateway,
         budget_error=budget_error,
         submission_result=submission_result,
-        report_paths=report_paths,
+        report_paths=finalized.report_paths,
     )
 
 
