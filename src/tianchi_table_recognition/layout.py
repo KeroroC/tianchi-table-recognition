@@ -38,8 +38,16 @@ class DetectedTableRegion:
     encoded: EncodedImage
 
 
-@dataclass(frozen=True)
-class _CandidateBox:
+@dataclass(frozen=True, slots=True)
+class _SegmentRect:
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CandidateRegion:
     x1: int
     y1: int
     x2: int
@@ -91,7 +99,7 @@ def _span_overlap_ratio(a1: int, a2: int, b1: int, b2: int) -> float:
 def _extract_horizontal_lines(
     ink: NDArray[np.bool_],
     min_len: int,
-) -> list[tuple[int, int, int, int]]:
+) -> list[_SegmentRect]:
     closed = _close_1d_horizontal(ink)
     raw_runs: list[tuple[int, int, int]] = []
     for y in range(closed.shape[0]):
@@ -100,49 +108,48 @@ def _extract_horizontal_lines(
         for x1, x2 in _extract_1d_runs(closed[y], min_len):
             raw_runs.append((y, x1, x2))
 
-    merged: list[list[int]] = []
+    merged: list[_SegmentRect] = []
     for y, x1, x2 in raw_runs:
-        matched = False
-        for box in merged:
-            if y - box[3] <= 4 and _span_overlap_ratio(x1, x2, box[0], box[2]) >= 0.5:
-                box[0] = min(box[0], x1)
-                box[2] = max(box[2], x2)
-                box[3] = max(box[3], y + 1)
-                matched = True
+        matched_idx = -1
+        for idx, seg in enumerate(merged):
+            if y - seg.y2 <= 4 and _span_overlap_ratio(x1, x2, seg.x1, seg.x2) >= 0.5:
+                merged[idx] = _SegmentRect(
+                    x1=min(seg.x1, x1),
+                    y1=seg.y1,
+                    x2=max(seg.x2, x2),
+                    y2=max(seg.y2, y + 1),
+                )
+                matched_idx = idx
                 break
-        if not matched:
-            merged.append([x1, y, x2, y + 1])
-    return [(b[0], b[1], b[2], b[3]) for b in merged]
+        if matched_idx < 0:
+            merged.append(_SegmentRect(x1=x1, y1=y, x2=x2, y2=y + 1))
+    return merged
 
 
 def _extract_vertical_lines(
     ink: NDArray[np.bool_],
     min_len: int,
-) -> list[tuple[int, int, int, int]]:
+) -> list[_SegmentRect]:
     # Transpose to reuse horizontal 1D line extraction identically.
-    t_lines = _extract_horizontal_lines(ink.T, min_len)
-    return [(y1, x1, y2, x2) for x1, y1, x2, y2 in t_lines]
+    return [
+        _SegmentRect(x1=seg.y1, y1=seg.x1, x2=seg.y2, y2=seg.x2)
+        for seg in _extract_horizontal_lines(ink.T, min_len)
+    ]
 
 
-def _lines_intersect(
-    hline: tuple[int, int, int, int],
-    vline: tuple[int, int, int, int],
-    tol: int = 6,
-) -> bool:
-    hx1, hy1, hx2, hy2 = hline
-    vx1, vy1, vx2, vy2 = vline
+def _lines_intersect(hline: _SegmentRect, vline: _SegmentRect, tol: int = 6) -> bool:
     return (
-        hx1 - tol <= vx2
-        and vx1 <= hx2 + tol
-        and vy1 - tol <= hy2
-        and hy1 <= vy2 + tol
+        hline.x1 - tol <= vline.x2
+        and vline.x1 <= hline.x2 + tol
+        and vline.y1 - tol <= hline.y2
+        and hline.y1 <= vline.y2 + tol
     )
 
 
-def _detect_grid_line_boxes(
-    h_lines: list[tuple[int, int, int, int]],
-    v_lines: list[tuple[int, int, int, int]],
-) -> tuple[list[_CandidateBox], set[int]]:
+def _detect_grid_line_regions(
+    h_lines: list[_SegmentRect],
+    v_lines: list[_SegmentRect],
+) -> tuple[list[_CandidateRegion], set[int]]:
     if len(h_lines) < 2 or len(v_lines) < 2:
         return ([], set())
 
@@ -156,7 +163,7 @@ def _detect_grid_line_boxes(
                 adj[n_h + vi].append(hi)
 
     visited = [False] * (n_h + n_v)
-    boxes: list[_CandidateBox] = []
+    regions: list[_CandidateRegion] = []
     used_h_indices: set[int] = set()
 
     for start in range(n_h):
@@ -179,54 +186,50 @@ def _detect_grid_line_boxes(
 
         if len(comp_h) >= 2 and len(comp_v) >= 2:
             all_lines = [h_lines[i] for i in comp_h] + [v_lines[i] for i in comp_v]
-            boxes.append(
-                _CandidateBox(
-                    x1=min(b[0] for b in all_lines),
-                    y1=min(b[1] for b in all_lines),
-                    x2=max(b[2] for b in all_lines),
-                    y2=max(b[3] for b in all_lines),
+            regions.append(
+                _CandidateRegion(
+                    x1=min(seg.x1 for seg in all_lines),
+                    y1=min(seg.y1 for seg in all_lines),
+                    x2=max(seg.x2 for seg in all_lines),
+                    y2=max(seg.y2 for seg in all_lines),
                     method="grid_lines",
                     confidence=0.95,
                 )
             )
             used_h_indices.update(comp_h)
 
-    return (boxes, used_h_indices)
+    return (regions, used_h_indices)
 
 
-def _x_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
-    inter = max(0, min(a[2], b[2]) - max(a[0], b[0]))
-    union = max(a[2], b[2]) - min(a[0], b[0])
+def _x_iou(a: _SegmentRect, b: _SegmentRect) -> float:
+    inter = max(0, min(a.x2, b.x2) - max(a.x1, b.x1))
+    union = max(a.x2, b.x2) - min(a.x1, b.x1)
     return inter / float(max(1, union))
 
 
-def _rules_align_horizontally(
-    a: tuple[int, int, int, int],
-    b: tuple[int, int, int, int],
-    page_w: int,
-) -> bool:
+def _rules_align_horizontally(a: _SegmentRect, b: _SegmentRect, page_w: int) -> bool:
     edge_tol = max(24, int(round(page_w * 0.04)))
-    if abs(a[0] - b[0]) <= edge_tol and abs(a[2] - b[2]) <= edge_tol:
+    if abs(a.x1 - b.x1) <= edge_tol and abs(a.x2 - b.x2) <= edge_tol:
         return True
     return _x_iou(a, b) >= 0.85
 
 
-def _detect_horizontal_rule_boxes(
+def _detect_horizontal_rule_regions(
     ink: NDArray[np.bool_],
-    h_lines: list[tuple[int, int, int, int]],
+    h_lines: list[_SegmentRect],
     used_h_indices: set[int],
-    existing_boxes: list[_CandidateBox],
-) -> list[_CandidateBox]:
+    existing_regions: list[_CandidateRegion],
+) -> list[_CandidateRegion]:
     page_h, page_w = ink.shape
-    remaining: list[tuple[int, int, int, int]] = []
+    remaining: list[_SegmentRect] = []
     for idx, hline in enumerate(h_lines):
         if idx in used_h_indices:
             continue
-        cy = (hline[1] + hline[3]) * 0.5
-        cx = (hline[0] + hline[2]) * 0.5
+        cy = (hline.y1 + hline.y2) * 0.5
+        cx = (hline.x1 + hline.x2) * 0.5
         inside_existing = any(
-            box.x1 - 8 <= cx <= box.x2 + 8 and box.y1 - 8 <= cy <= box.y2 + 8
-            for box in existing_boxes
+            reg.x1 - 8 <= cx <= reg.x2 + 8 and reg.y1 - 8 <= cy <= reg.y2 + 8
+            for reg in existing_regions
         )
         if not inside_existing:
             remaining.append(hline)
@@ -234,46 +237,46 @@ def _detect_horizontal_rule_boxes(
     if len(remaining) < 2:
         return []
 
-    remaining.sort(key=lambda b: b[1])
+    remaining.sort(key=lambda seg: seg.y1)
     max_gap = max(120, int(round(page_h * 0.45)))
-    clusters: list[list[tuple[int, int, int, int]]] = []
+    clusters: list[list[_SegmentRect]] = []
     for line in remaining:
         placed = False
         for cluster in reversed(clusters):
             prev = cluster[-1]
-            if line[1] - prev[3] <= max_gap and _rules_align_horizontally(prev, line, page_w):
+            if line.y1 - prev.y2 <= max_gap and _rules_align_horizontally(prev, line, page_w):
                 cluster.append(line)
                 placed = True
                 break
         if not placed:
             clusters.append([line])
 
-    margin_gap_limit = max(90, int(round(page_h * 0.10)))
-    boxes: list[_CandidateBox] = []
+    margin_gap_limit = max(48, int(round(page_h * 0.06)))
+    regions: list[_CandidateRegion] = []
     for cluster in clusters:
-        # Trim isolated decorative page header/footer rule separated by a large gap
+        # Trim isolated decorative page header/footer divider rules near page edges.
         while len(cluster) >= 3 and (
-            cluster[0][3] < int(page_h * 0.08)
-            and (cluster[1][1] - cluster[0][3]) > margin_gap_limit
+            cluster[0].y2 < int(page_h * 0.08)
+            and (cluster[1].y1 - cluster[0].y2) > margin_gap_limit
         ):
             cluster = cluster[1:]
         while len(cluster) >= 3 and (
-            cluster[-1][1] > int(page_h * 0.92)
-            and (cluster[-1][1] - cluster[-2][3]) > margin_gap_limit
+            cluster[-1].y1 > int(page_h * 0.92)
+            and (cluster[-1].y1 - cluster[-2].y2) > margin_gap_limit
         ):
             cluster = cluster[:-1]
         if len(cluster) < 2:
             continue
 
-        x1 = min(b[0] for b in cluster)
-        y1 = min(b[1] for b in cluster)
-        x2 = max(b[2] for b in cluster)
-        y2 = max(b[3] for b in cluster)
+        x1 = min(seg.x1 for seg in cluster)
+        y1 = min(seg.y1 for seg in cluster)
+        x2 = max(seg.x2 for seg in cluster)
+        y2 = max(seg.y2 for seg in cluster)
         interior = ink[y1:y2, x1:x2]
         if interior.size == 0 or float(interior.mean()) < 0.002:
             continue
-        boxes.append(
-            _CandidateBox(
+        regions.append(
+            _CandidateRegion(
                 x1=x1,
                 y1=y1,
                 x2=x2,
@@ -282,13 +285,13 @@ def _detect_horizontal_rule_boxes(
                 confidence=0.85,
             )
         )
-    return boxes
+    return regions
 
 
-def _detect_borderless_table_boxes(
+def _detect_borderless_table_regions(
     ink: NDArray[np.bool_],
     cfg: LayoutAnalysisConfig,
-) -> list[_CandidateBox]:
+) -> list[_CandidateRegion]:
     page_h, page_w = ink.shape
     row_has_ink = ink.sum(axis=1) >= max(3, int(round(page_w * 0.004)))
     if not bool(np.any(row_has_ink)):
@@ -307,7 +310,7 @@ def _detect_borderless_table_boxes(
     min_w = max(cfg.min_region_width_px, int(round(page_w * cfg.min_region_width_ratio)))
     min_gutter_w = max(14, int(round(page_w * 0.015)))
 
-    boxes: list[_CandidateBox] = []
+    regions: list[_CandidateRegion] = []
     for by1, by2 in bands:
         if by2 - by1 < min_h:
             continue
@@ -315,8 +318,7 @@ def _detect_borderless_table_boxes(
             continue
         band_ink = ink[by1:by2, :]
         col_frac = band_ink.mean(axis=0)
-        ink_cols = col_frac > 0.008
-        col_runs = _extract_1d_runs(ink_cols, min_len=6)
+        col_runs = _extract_1d_runs(col_frac > 0.008, min_len=6)
         if len(col_runs) < 2:
             continue
         gutters = [
@@ -330,8 +332,8 @@ def _detect_borderless_table_boxes(
         bx2 = col_runs[-1][1]
         if bx2 - bx1 < min_w:
             continue
-        boxes.append(
-            _CandidateBox(
+        regions.append(
+            _CandidateRegion(
                 x1=bx1,
                 y1=by1,
                 x2=bx2,
@@ -340,49 +342,49 @@ def _detect_borderless_table_boxes(
                 confidence=0.7,
             )
         )
-    return boxes
+    return regions
 
 
-def _filter_and_pad_boxes(
-    candidates: list[_CandidateBox],
+def _filter_and_pad_regions(
+    candidates: list[_CandidateRegion],
     *,
     page_w: int,
     page_h: int,
     cfg: LayoutAnalysisConfig,
-) -> list[_CandidateBox]:
+) -> list[_CandidateRegion]:
     min_w = max(cfg.min_region_width_px, int(round(page_w * cfg.min_region_width_ratio)))
     min_h = max(cfg.min_region_height_px, int(round(page_h * cfg.min_region_height_ratio)))
-    sized = [b for b in candidates if b.width >= min_w and b.height >= min_h]
+    sized = [reg for reg in candidates if reg.width >= min_w and reg.height >= min_h]
 
     # Drop smaller candidates largely nested inside a bigger candidate.
-    kept: list[_CandidateBox] = []
-    for box in sorted(sized, key=lambda b: b.area, reverse=True):
+    kept: list[_CandidateRegion] = []
+    for reg in sorted(sized, key=lambda r: r.area, reverse=True):
         nested = False
         for parent in kept:
-            ix1 = max(box.x1, parent.x1)
-            iy1 = max(box.y1, parent.y1)
-            ix2 = min(box.x2, parent.x2)
-            iy2 = min(box.y2, parent.y2)
+            ix1 = max(reg.x1, parent.x1)
+            iy1 = max(reg.y1, parent.y1)
+            ix2 = min(reg.x2, parent.x2)
+            iy2 = min(reg.y2, parent.y2)
             if ix2 > ix1 and iy2 > iy1:
                 inter_area = (ix2 - ix1) * (iy2 - iy1)
-                if inter_area >= 0.85 * max(1, box.area):
+                if inter_area >= 0.85 * max(1, reg.area):
                     nested = True
                     break
         if not nested:
-            kept.append(box)
+            kept.append(reg)
 
     padded = [
-        _CandidateBox(
-            x1=max(0, box.x1 - cfg.margin_px),
-            y1=max(0, box.y1 - cfg.margin_px),
-            x2=min(page_w, box.x2 + cfg.margin_px),
-            y2=min(page_h, box.y2 + cfg.margin_px),
-            method=box.method,
-            confidence=box.confidence,
+        _CandidateRegion(
+            x1=max(0, reg.x1 - cfg.margin_px),
+            y1=max(0, reg.y1 - cfg.margin_px),
+            x2=min(page_w, reg.x2 + cfg.margin_px),
+            y2=min(page_h, reg.y2 + cfg.margin_px),
+            method=reg.method,
+            confidence=reg.confidence,
         )
-        for box in kept
+        for reg in kept
     ]
-    padded.sort(key=lambda b: (b.y1, b.x1))
+    padded.sort(key=lambda r: (r.y1, r.x1))
     return padded
 
 
@@ -408,18 +410,18 @@ def detect_table_regions(
     h_lines = _extract_horizontal_lines(ink, min_len=min_h_len)
     v_lines = _extract_vertical_lines(ink, min_len=min_v_len)
 
-    grid_boxes, used_h = _detect_grid_line_boxes(h_lines, v_lines)
-    rule_boxes = _detect_horizontal_rule_boxes(ink, h_lines, used_h, grid_boxes)
-    candidates = grid_boxes + rule_boxes
+    grid_regions, used_h = _detect_grid_line_regions(h_lines, v_lines)
+    rule_regions = _detect_horizontal_rule_regions(ink, h_lines, used_h, grid_regions)
+    candidates = grid_regions + rule_regions
     if not candidates:
-        candidates = _detect_borderless_table_boxes(ink, cfg)
+        candidates = _detect_borderless_table_regions(ink, cfg)
 
-    final_boxes = _filter_and_pad_boxes(
+    final_regions = _filter_and_pad_regions(
         candidates, page_w=page_w, page_h=page_h, cfg=cfg
     )
-    if not final_boxes:
-        final_boxes = [
-            _CandidateBox(
+    if not final_regions:
+        final_regions = [
+            _CandidateRegion(
                 x1=0,
                 y1=0,
                 x2=page_w,
@@ -430,10 +432,10 @@ def detect_table_regions(
         ]
 
     results: list[DetectedTableRegion] = []
-    for idx, box in enumerate(final_boxes):
-        cropped = rgb.crop((box.x1, box.y1, box.x2, box.y2))
+    for idx, reg in enumerate(final_regions):
+        cropped = rgb.crop((reg.x1, reg.y1, reg.x2, reg.y2))
         crop_w, crop_h = cropped.size
-        bbox_proc = (float(box.x1), float(box.y1), float(box.x2), float(box.y2))
+        bbox_proc = (float(reg.x1), float(reg.y1), float(reg.x2), float(reg.y2))
         orig_bbox = active_transform.map_processed_bbox_to_original(bbox_proc)
         region = TableRegion(
             region_id=f"region_{idx}",
@@ -441,8 +443,8 @@ def detect_table_regions(
             original_page_bbox=orig_bbox,
             crop_width=crop_w,
             crop_height=crop_h,
-            confidence=box.confidence,
-            detection_method=box.method,
+            confidence=reg.confidence,
+            detection_method=reg.method,
         )
         results.append(
             DetectedTableRegion(

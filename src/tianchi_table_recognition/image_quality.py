@@ -63,26 +63,44 @@ def encode_pil_image(image: Image.Image) -> EncodedImage:
     )
 
 
-def _estimate_background_gray(gray: Image.Image) -> NDArray[np.float32]:
-    """Estimate smooth local background illumination on a grayscale image."""
-    w, h = gray.size
-    scale = min(1.0, 96.0 / max(w, h))
-    small_w = max(8, int(round(w * scale)))
-    small_h = max(8, int(round(h * scale)))
-    small = gray.resize((small_w, small_h), Image.Resampling.BILINEAR)
+def _downsample_max_edge(image: Image.Image, max_edge: int) -> Image.Image:
+    w, h = image.size
+    scale = min(1.0, float(max_edge) / max(w, h))
+    if scale >= 1.0:
+        return image
+    return image.resize(
+        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+        Image.Resampling.BILINEAR,
+    )
+
+
+def _estimate_background_image(image: Image.Image) -> Image.Image:
+    """Estimate smooth local background illumination on an L or RGB image."""
+    w, h = image.size
+    small = _downsample_max_edge(image, 96)
+    if small.size[0] < 8 or small.size[1] < 8:
+        small = image.resize(
+            (max(8, small.size[0]), max(8, small.size[1])),
+            Image.Resampling.BILINEAR,
+        )
     bg_small = small.filter(ImageFilter.MaxFilter(size=5)).filter(
         ImageFilter.GaussianBlur(radius=3)
     )
-    bg_full = bg_small.resize((w, h), Image.Resampling.BILINEAR)
-    return np.asarray(bg_full, dtype=np.float32)
+    return bg_small.resize((w, h), Image.Resampling.BILINEAR)
+
+
+def _normalize_against_background(image: Image.Image) -> NDArray[np.float32]:
+    bg_full = _estimate_background_image(image)
+    img_arr = np.asarray(image, dtype=np.float32)
+    bg_arr = np.asarray(bg_full, dtype=np.float32)
+    norm: NDArray[np.float32] = np.clip((img_arr / np.maximum(bg_arr, 1.0)) * 255.0, 0.0, 255.0)
+    return norm
 
 
 def compute_ink_mask(image: Image.Image) -> NDArray[np.bool_]:
     """Compute a shadow-robust boolean foreground ink mask (True = foreground ink)."""
     gray_img = image.convert("L")
-    gray_arr = np.asarray(gray_img, dtype=np.float32)
-    bg_arr = _estimate_background_gray(gray_img)
-    norm_arr = np.clip((gray_arr / np.maximum(bg_arr, 1.0)) * 255.0, 0.0, 255.0)
+    norm_arr = _normalize_against_background(gray_img)
     bg_val = float(np.percentile(norm_arr, 90))
     fg_val = float(np.percentile(norm_arr, 1))
     contrast = bg_val - fg_val
@@ -163,15 +181,7 @@ def detect_quarter_turn_rotation(
 ) -> Literal[0, 90, 180, 270]:
     """Detect whether a page is rotated 90°/270° and return the CW fix angle."""
     cfg = config or ImageEnhancementConfig()
-    w, h = image.size
-    scale = min(1.0, 800.0 / max(w, h))
-    if scale < 1.0:
-        sample = image.resize(
-            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-            Image.Resampling.BILINEAR,
-        )
-    else:
-        sample = image
+    sample = _downsample_max_edge(image, 800)
 
     ink = compute_ink_mask(sample)
     sh, sw = ink.shape
@@ -198,11 +208,14 @@ def detect_quarter_turn_rotation(
     if vy <= hx * cfg.rotation_aspect_ratio_threshold:
         return 0
 
-    ys, _xs = np.where(text)
+    ys, xs = np.where(text)
     y_mid = (float(ys.min()) + float(ys.max())) / 2.0
-    top_mass = int(np.sum(ys < y_mid))
-    bot_mass = int(np.sum(ys >= y_mid))
-    if top_mass >= bot_mass:
+    vertical_bias = int(np.sum(ys < y_mid)) - int(np.sum(ys >= y_mid))
+    # Upright top/header sits on right edge under 90° CW vs left edge under 270° CW.
+    right_band = int(np.sum(xs >= sw * 0.78))
+    left_band = int(np.sum(xs <= sw * 0.22))
+    header_bias = right_band - left_band
+    if vertical_bias + header_bias >= 0:
         return 270
     return 90
 
@@ -243,15 +256,7 @@ def detect_skew_angle(
 ) -> float:
     """Estimate the CCW correction angle (in degrees) needed to deskew the page."""
     cfg = config or ImageEnhancementConfig()
-    w, h = image.size
-    scale = min(1.0, 600.0 / max(w, h))
-    if scale < 1.0:
-        sample = image.resize(
-            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-            Image.Resampling.BILINEAR,
-        )
-    else:
-        sample = image
+    sample = _downsample_max_edge(image, 600)
 
     ink = compute_ink_mask(sample)
     if int(ink.sum()) < 100:
@@ -294,19 +299,7 @@ def detect_skew_angle(
 def remove_shadow(image: Image.Image) -> Image.Image:
     """Normalize uneven illumination shadows while preserving foreground ink."""
     rgb = image.convert("RGB") if image.mode != "RGB" else image
-    w, h = rgb.size
-    scale = min(1.0, 96.0 / max(w, h))
-    small_w = max(8, int(round(w * scale)))
-    small_h = max(8, int(round(h * scale)))
-    small = rgb.resize((small_w, small_h), Image.Resampling.BILINEAR)
-    bg_small = small.filter(ImageFilter.MaxFilter(size=5)).filter(
-        ImageFilter.GaussianBlur(radius=3)
-    )
-    bg_full = bg_small.resize((w, h), Image.Resampling.BILINEAR)
-
-    img_arr = np.asarray(rgb, dtype=np.float32)
-    bg_arr = np.asarray(bg_full, dtype=np.float32)
-    normalized = np.clip((img_arr / np.maximum(bg_arr, 1.0)) * 255.0, 0.0, 255.0).astype(np.uint8)
+    normalized = _normalize_against_background(rgb).astype(np.uint8)
     return Image.fromarray(normalized, mode="RGB")
 
 
@@ -426,6 +419,8 @@ def preprocess_page_image(
         operations.append(f"deskew_{deskew_angle:+.2f}deg")
     deskew_w, deskew_h = rgb.size
 
+    pre_upscale_quality = assess_image_quality(rgb, cfg)
+
     scale_factor = 1.0
     min_edge = min(deskew_w, deskew_h)
     max_edge = max(deskew_w, deskew_h)
@@ -443,23 +438,17 @@ def preprocess_page_image(
             operations.append(f"upscale_{scale_factor:g}x")
     proc_w, proc_h = rgb.size
 
-    quality = assess_image_quality(rgb, cfg)
+    quality = assess_image_quality(rgb, cfg) if scale_factor != 1.0 else pre_upscale_quality
     shadow_applied = False
-    clahe_applied = False
+    should_apply_clahe = quality.is_low_contrast
     if quality.has_shadow:
         rgb = remove_shadow(rgb)
         shadow_applied = True
         operations.append("shadow_removal")
-        post_shadow = assess_image_quality(rgb, cfg)
-        if post_shadow.is_low_contrast:
-            rgb = apply_clahe(
-                rgb,
-                clip_limit=cfg.clahe_clip_limit,
-                tile_grid_size=cfg.clahe_tile_grid_size,
-            )
-            clahe_applied = True
-            operations.append("clahe")
-    elif quality.is_low_contrast:
+        should_apply_clahe = assess_image_quality(rgb, cfg).is_low_contrast
+
+    clahe_applied = False
+    if should_apply_clahe:
         rgb = apply_clahe(
             rgb,
             clip_limit=cfg.clahe_clip_limit,
@@ -489,7 +478,7 @@ def preprocess_page_image(
         shadow_removal_applied=shadow_applied,
         clahe_applied=clahe_applied,
         operations_applied=tuple(operations),
-        quality_metrics=quality,
+        quality_metrics=pre_upscale_quality,
         coordinate_transform=transform,
     )
     return ProcessedPageImage(image=rgb, metadata=metadata, transform=transform)

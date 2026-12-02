@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal
@@ -231,40 +231,43 @@ class PageCoordinateTransform(BaseModel):
         x1, y1 = self._deskew_inverse(x2, y2)
         return self._inverse_rotate_cw_point(x1, y1)
 
+    def _transform_bbox(
+        self,
+        bbox: Sequence[float],
+        point_fn: Callable[[float, float], tuple[float, float]],
+        bound_w: int,
+        bound_h: int,
+    ) -> tuple[float, float, float, float]:
+        mapped = [point_fn(px, py) for px, py in _bbox_corners(bbox)]
+        xs = [pt[0] for pt in mapped]
+        ys = [pt[1] for pt in mapped]
+        return (
+            round(_clamp(min(xs), 0.0, float(bound_w)), 2),
+            round(_clamp(min(ys), 0.0, float(bound_h)), 2),
+            round(_clamp(max(xs), 0.0, float(bound_w)), 2),
+            round(_clamp(max(ys), 0.0, float(bound_h)), 2),
+        )
+
     def map_processed_bbox_to_original(
         self, bbox: Sequence[float]
     ) -> tuple[float, float, float, float]:
         """Map a processed-page bbox [x1, y1, x2, y2] back into clamped original coordinates."""
-        mapped = [
-            self.map_processed_point_to_original(px, py) for px, py in _bbox_corners(bbox)
-        ]
-        xs = [pt[0] for pt in mapped]
-        ys = [pt[1] for pt in mapped]
-        w0 = float(self.original_width)
-        h0 = float(self.original_height)
-        return (
-            round(_clamp(min(xs), 0.0, w0), 2),
-            round(_clamp(min(ys), 0.0, h0), 2),
-            round(_clamp(max(xs), 0.0, w0), 2),
-            round(_clamp(max(ys), 0.0, h0), 2),
+        return self._transform_bbox(
+            bbox,
+            self.map_processed_point_to_original,
+            self.original_width,
+            self.original_height,
         )
 
     def map_original_bbox_to_processed(
         self, bbox: Sequence[float]
     ) -> tuple[float, float, float, float]:
         """Map an original-page bbox [x1, y1, x2, y2] into clamped processed coordinates."""
-        mapped = [
-            self.map_original_point_to_processed(px, py) for px, py in _bbox_corners(bbox)
-        ]
-        xs = [pt[0] for pt in mapped]
-        ys = [pt[1] for pt in mapped]
-        wp = float(self.processed_width)
-        hp = float(self.processed_height)
-        return (
-            round(_clamp(min(xs), 0.0, wp), 2),
-            round(_clamp(min(ys), 0.0, hp), 2),
-            round(_clamp(max(xs), 0.0, wp), 2),
-            round(_clamp(max(ys), 0.0, hp), 2),
+        return self._transform_bbox(
+            bbox,
+            self.map_original_point_to_processed,
+            self.processed_width,
+            self.processed_height,
         )
 
 

@@ -131,6 +131,8 @@ def test_low_resolution_image_upscales_2x_and_maps_coordinates(tmp_path: Path) -
 
     processed = preprocess_page_image(lowres)
     assert processed.metadata.scale_factor == 2.0
+    assert processed.metadata.quality_metrics is not None
+    assert processed.metadata.quality_metrics.is_low_resolution is True
     assert processed.image.size == (1040, 720)
     assert "upscale_2x" in processed.metadata.operations_applied
 

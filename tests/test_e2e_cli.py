@@ -1779,6 +1779,7 @@ def test_e2e_cli_quality_routing_and_table_region_cropping_with_cache_isolation(
         "secret_lowres_scan.png",
         "secret_noisy_header_footer.png",
         "secret_clean_highres.png",
+        "secret_skewed_shadowed_scan.png",
     ]
 
     rot_spec = create_synthetic_table_page(
@@ -1819,6 +1820,17 @@ def test_e2e_cli_quality_routing_and_table_region_cropping_with_cache_isolation(
         rows=6,
         cols=4,
     )
+    skew_shadow_spec = create_synthetic_table_page(
+        docs_dir / forbidden[4],
+        width=1200,
+        height=960,
+        table_rect=(140, 200, 1060, 760),
+        rows=5,
+        cols=4,
+        skew_degrees=4.5,
+        low_contrast_range=(120, 195),
+        shadow_strength=0.45,
+    )
     raw_bytes_before = {name: (docs_dir / name).read_bytes() for name in forbidden}
 
     rows = [
@@ -1834,10 +1846,13 @@ def test_e2e_cli_quality_routing_and_table_region_cropping_with_cache_isolation(
         SyntheticQuestionRow(
             "004", forbidden[3], "extract", "高清表日期是什么？", "T1", "string"
         ),
+        SyntheticQuestionRow(
+            "005", forbidden[4], "extract", "倾斜阴影表数值是多少？", "T1", "number"
+        ),
     ]
     write_questions_workbook(dataset_dir / "tests.xlsx", rows)
     write_submission_template(
-        dataset_dir / "submission_template.xlsx", ["001", "002", "003", "004"]
+        dataset_dir / "submission_template.xlsx", ["001", "002", "003", "004", "005"]
     )
 
     def _handler(req: TransportRequest) -> TransportResponse:
@@ -1866,7 +1881,13 @@ def test_e2e_cli_quality_routing_and_table_region_cropping_with_cache_isolation(
             return TransportResponse(
                 content=payload, prompt_tokens=100, completion_tokens=40, total_tokens=140
             )
-        answers = {"001": "1250", "002": "350", "003": "00789", "004": "2024-06-30"}
+        answers = {
+            "001": "1250",
+            "002": "350",
+            "003": "00789",
+            "004": "2024-06-30",
+            "005": "920",
+        }
         assert req.question_id is not None
         return TransportResponse(
             content=answers[req.question_id],
@@ -1898,8 +1919,8 @@ def test_e2e_cli_quality_routing_and_table_region_cropping_with_cache_isolation(
         transport=transport,
     )
     assert rc == EXIT_OK
-    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 4
-    assert transport.count_calls(ModelRole.TEXT_REASON) == 4
+    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 5
+    assert transport.count_calls(ModelRole.TEXT_REASON) == 5
     transport.assert_no_filename_leak(forbidden)
 
     run_meta = json.loads((work_dir / "runs" / "t7_enhanced" / "run_meta.json").read_text("utf-8"))
@@ -1931,9 +1952,13 @@ def test_e2e_cli_quality_routing_and_table_region_cropping_with_cache_isolation(
     clean_sent = vision_by_key[key_by_name[forbidden[3]]]
     assert clean_sent.width < clean_spec.width and clean_sent.height < clean_spec.height
 
+    # Verify skewed+shadowed doc was cropped smaller than skewed input
+    skew_sent = vision_by_key[key_by_name[forbidden[4]]]
+    assert skew_sent.width < skew_shadow_spec.width and skew_sent.height < skew_shadow_spec.height
+
     # Verify cached v2.0 PageArtifacts record preprocessing, TableRegions, and mapped bboxes
     artifact_files = list((work_dir / "cache" / "page_artifacts").glob("*.json"))
-    assert len(artifact_files) == 4
+    assert len(artifact_files) == 5
     artifacts_by_key = {}
     for af in artifact_files:
         raw_txt = af.read_text(encoding="utf-8")
@@ -1947,11 +1972,23 @@ def test_e2e_cli_quality_routing_and_table_region_cropping_with_cache_isolation(
     assert clean_art["preprocessing"]["operations_applied"] == []
     assert len(clean_art["table_regions"]) == 1
 
+    lowres_art = artifacts_by_key[key_by_name[forbidden[1]]]
+    assert lowres_art["preprocessing"]["scale_factor"] == 2.0
+    assert lowres_art["preprocessing"]["quality_metrics"]["is_low_resolution"] is True
+
     rot_art = artifacts_by_key[key_by_name[forbidden[0]]]
     assert rot_art["preprocessing"]["rotation_cw_degrees"] == 270
     rot_orig_bbox = rot_art["table_regions"][0]["original_page_bbox"]
     assert rot_orig_bbox[0] <= rot_spec.original_table_rects[0][0] + 1.0
     assert rot_orig_bbox[2] >= rot_spec.original_table_rects[0][2] - 1.0
+    rot_cell_bbox = rot_art["tables"][0]["cells"][0]["bbox"]
+    assert rot_orig_bbox[0] <= rot_cell_bbox[0] < rot_cell_bbox[2] <= rot_orig_bbox[2]
+    assert rot_orig_bbox[1] <= rot_cell_bbox[1] < rot_cell_bbox[3] <= rot_orig_bbox[3]
+
+    skew_art = artifacts_by_key[key_by_name[forbidden[4]]]
+    assert abs(skew_art["preprocessing"]["deskew_angle_degrees"] - (-4.5)) <= 0.8
+    assert skew_art["preprocessing"]["shadow_removal_applied"] is True
+    assert skew_art["preprocessing"]["clahe_applied"] is True
 
     # Verify original source images were never modified
     for fname, before_bytes in raw_bytes_before.items():
@@ -1971,6 +2008,7 @@ def test_e2e_cli_quality_routing_and_table_region_cropping_with_cache_isolation(
             ("002", "350", "@"),
             ("003", "00789", "@"),
             ("004", "2024-06-30", "@"),
+            ("005", "920", "@"),
         ]
     finally:
         wb.close()
@@ -1994,6 +2032,6 @@ def test_e2e_cli_quality_routing_and_table_region_cropping_with_cache_isolation(
         transport=transport,
     )
     assert rc_base == EXIT_OK
-    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 8
-    assert len(list((work_dir / "cache" / "page_artifacts").glob("*.json"))) == 8
+    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 10
+    assert len(list((work_dir / "cache" / "page_artifacts").glob("*.json"))) == 10
 
