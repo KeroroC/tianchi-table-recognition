@@ -28,6 +28,13 @@ from tianchi_table_recognition.models import (
     SourceDocumentRef,
 )
 from tianchi_table_recognition.preprocessing import OriginalPageStore
+from tianchi_table_recognition.reporting import (
+    HealthReportPaths,
+    RunComparison,
+    compare_runs,
+    resolve_run_store,
+    write_health_reports,
+)
 from tianchi_table_recognition.run_store import (
     RESULTS_ADAPTER,
     RunResumeError,
@@ -64,6 +71,8 @@ class RunSummary(BaseModel):
     cost_cny_used: float = 0.0
     budget_exceeded_reason: BudgetReason | None = None
     submission_result: SubmissionExportResult | None = None
+    health_report_json_path: Path | None = None
+    health_report_md_path: Path | None = None
 
 
 def _export_run_submission(
@@ -248,6 +257,7 @@ def _build_summary(
     gateway: ModelGateway,
     budget_error: BudgetExceededError | None,
     submission_result: SubmissionExportResult | None = None,
+    report_paths: HealthReportPaths | None = None,
 ) -> RunSummary:
     return RunSummary(
         run_id=run_id,
@@ -264,6 +274,8 @@ def _build_summary(
         cost_cny_used=gateway.cost_cny_used,
         budget_exceeded_reason=budget_error.reason if budget_error else None,
         submission_result=submission_result,
+        health_report_json_path=report_paths.json_path if report_paths else None,
+        health_report_md_path=report_paths.md_path if report_paths else None,
     )
 
 
@@ -276,7 +288,7 @@ def _finalize_run_state(
     gateway: ModelGateway,
     status: RunStatus,
     budget_error: BudgetExceededError | None,
-) -> tuple[int, int, int]:
+) -> tuple[int, int, int, HealthReportPaths]:
     ordered_ids = [q.id for q in questions]
     store.flush_results(results_by_id, ordered_ids=ordered_ids)
 
@@ -317,7 +329,8 @@ def _finalize_run_state(
     run_meta["failed_question_count"] = failed_count
     run_meta["pending_question_ids"] = pending_ids
     store.save_meta(run_meta)
-    return succeeded_count, failed_count, len(pending_ids)
+    report_paths = write_health_reports(store)
+    return succeeded_count, failed_count, len(pending_ids), report_paths
 
 
 def run_pipeline(
@@ -477,7 +490,7 @@ def run_pipeline(
 
     if interrupted or budget_error is not None:
         halt_status = RunStatus.INTERRUPTED if interrupted else RunStatus.BUDGET_EXCEEDED
-        succeeded_count, failed_count, pending_count = _finalize_run_state(
+        succeeded_count, failed_count, pending_count, report_paths = _finalize_run_state(
             store=store,
             run_meta=run_meta,
             results_by_id=results_by_id,
@@ -499,6 +512,7 @@ def run_pipeline(
             warnings_count=len(loaded.warnings),
             gateway=gateway,
             budget_error=budget_error,
+            report_paths=report_paths,
         )
 
     if stage == RunStage.STAGE1:
@@ -506,7 +520,11 @@ def run_pipeline(
         run_meta["updated_at"] = datetime.now(UTC).isoformat()
         run_meta["calls_used"] = gateway.calls_used
         run_meta["cost_cny_used"] = gateway.cost_cny_used
+        run_meta["completed_question_count"] = 0
+        run_meta["failed_question_count"] = 0
+        run_meta["pending_question_ids"] = [q.id for q in loaded.questions]
         store.save_meta(run_meta)
+        report_paths = write_health_reports(store)
         return _build_summary(
             run_id=active_run_id,
             run_dir=run_dir,
@@ -520,6 +538,7 @@ def run_pipeline(
             warnings_count=len(loaded.warnings),
             gateway=gateway,
             budget_error=None,
+            report_paths=report_paths,
         )
 
     stage2_candidates: list[Question] = []
@@ -572,7 +591,7 @@ def run_pipeline(
     else:
         final_status = RunStatus.COMPLETED
 
-    succeeded_count, failed_count, pending_count = _finalize_run_state(
+    succeeded_count, failed_count, pending_count, report_paths = _finalize_run_state(
         store=store,
         run_meta=run_meta,
         results_by_id=results_by_id,
@@ -606,6 +625,7 @@ def run_pipeline(
         gateway=gateway,
         budget_error=budget_error,
         submission_result=submission_result,
+        report_paths=report_paths,
     )
 
 
@@ -629,3 +649,27 @@ def export_existing_run(
         allow_partial=allow_partial,
         output_path=output_path,
     )
+
+
+def generate_run_health_report(
+    config: AppConfig,
+    *,
+    run_id: str,
+    output_json: Path | None = None,
+    output_md: Path | None = None,
+) -> HealthReportPaths:
+    """Regenerate JSON and Markdown Health Reports for a persisted Run."""
+    store = resolve_run_store(config.work_dir, run_id)
+    return write_health_reports(store, json_path=output_json, md_path=output_md)
+
+
+def compare_existing_runs(
+    config: AppConfig,
+    *,
+    run_a: str,
+    run_b: str,
+) -> RunComparison:
+    """Compare two persisted Runs by run ID or Run directory path."""
+    store_a = resolve_run_store(config.work_dir, run_a)
+    store_b = resolve_run_store(config.work_dir, run_b)
+    return compare_runs(store_a, store_b)

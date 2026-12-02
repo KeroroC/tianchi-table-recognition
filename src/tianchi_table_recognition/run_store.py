@@ -63,6 +63,16 @@ class RunStore:
         """Path to Run-isolated model audit ledger."""
         return self._run_dir / "audit_ledger.jsonl"
 
+    @property
+    def health_report_json_path(self) -> Path:
+        """Path to machine-readable JSON Health Report."""
+        return self._run_dir / "health_report.json"
+
+    @property
+    def health_report_md_path(self) -> Path:
+        """Path to human-readable Markdown Health Report."""
+        return self._run_dir / "health_report.md"
+
     def exists(self) -> bool:
         """Return True if any Run state file exists in run_dir."""
         return (
@@ -93,24 +103,37 @@ class RunStore:
             self.checkpoints_path.unlink(missing_ok=True)
             self.results_path.unlink(missing_ok=True)
             self.ledger_path.unlink(missing_ok=True)
+            self.health_report_json_path.unlink(missing_ok=True)
+            self.health_report_md_path.unlink(missing_ok=True)
+
+    def _read_ledger_entries_unlocked(self) -> list[dict[str, Any]]:
+        if not self.ledger_path.is_file():
+            return []
+        entries: list[dict[str, Any]] = []
+        for raw_line in self.ledger_path.read_text(encoding="utf-8").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                entry = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+        return entries
+
+    def load_ledger_entries(self) -> list[dict[str, Any]]:
+        """Load valid dict entries from audit_ledger.jsonl, skipping malformed lines."""
+        with self._lock:
+            return self._read_ledger_entries_unlocked()
 
     def load_prior_usage(self, meta: Mapping[str, Any] | None = None) -> tuple[int, float]:
         """Recover cumulative calls_used and cost_cny_used from ledger or run_meta."""
         with self._lock:
             if self.ledger_path.is_file():
-                calls = 0
-                cost_cny = 0.0
-                for raw_line in self.ledger_path.read_text(encoding="utf-8").splitlines():
-                    stripped = raw_line.strip()
-                    if not stripped:
-                        continue
-                    try:
-                        entry = json.loads(stripped)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(entry, dict):
-                        calls += 1
-                        cost_cny += float(entry.get("estimated_cost_cny") or 0.0)
+                entries = self._read_ledger_entries_unlocked()
+                calls = len(entries)
+                cost_cny = sum(float(entry.get("estimated_cost_cny") or 0.0) for entry in entries)
                 return calls, round(cost_cny, 8)
             if meta is not None:
                 return int(meta.get("calls_used") or 0), round(

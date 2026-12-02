@@ -1501,3 +1501,268 @@ def test_e2e_cli_invalid_resume_returns_error(tmp_path: Path) -> None:
         transport=transport,
     )
     assert rc_missing == EXIT_ERROR
+
+
+def test_e2e_cli_auto_generates_health_report_for_full_subset_budget_and_stage1_runs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dataset_dir, forbidden = _build_synthetic_dataset(tmp_path)
+    work_dir = tmp_path / "work"
+    out_xlsx = work_dir / "submissions" / "t6_full.xlsx"
+    transport = _make_fake_transport()
+
+    # 1. Full run auto-generates JSON + Markdown Health Reports
+    rc_full = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "t6_full",
+            "--output",
+            str(out_xlsx),
+        ],
+        transport=transport,
+    )
+    assert rc_full == EXIT_OK
+    full_json_path = work_dir / "runs" / "t6_full" / "health_report.json"
+    full_md_path = work_dir / "runs" / "t6_full" / "health_report.md"
+    assert full_json_path.is_file()
+    assert full_md_path.is_file()
+
+    full_report = json.loads(full_json_path.read_text(encoding="utf-8"))
+    assert full_report["run_id"] == "t6_full"
+    assert full_report["total_questions"] == 4
+    assert full_report["completed_count"] == 4
+    assert full_report["completion_rate"] == 1.0
+    assert full_report["normalization_warning_count"] == 1
+    assert full_report["format_validity"]["string"]["valid"] == 3
+    assert full_report["format_validity"]["json"]["valid"] == 1
+    assert full_report["strict_json_validity"]["pass_rate"] == 1.0
+    assert full_report["token_usage"]["total_calls"] == 6
+    assert full_report["local_rerecognition"]["enabled"] is False
+    assert full_report["subtotal_check"]["enabled"] is False
+    full_md = full_md_path.read_text(encoding="utf-8")
+    for fname in forbidden:
+        assert fname not in full_json_path.read_text(encoding="utf-8")
+        assert fname not in full_md
+
+    # 2. Subset --ids run (even when strict gate blocks export) still generates Health Reports
+    rc_subset = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--ids",
+            "001,004",
+            "--run-id",
+            "t6_subset",
+            "--output",
+            str(work_dir / "submissions" / "t6_subset.xlsx"),
+        ],
+        transport=transport,
+    )
+    assert rc_subset == EXIT_ERROR
+    sub_json_path = work_dir / "runs" / "t6_subset" / "health_report.json"
+    sub_md_path = work_dir / "runs" / "t6_subset" / "health_report.md"
+    assert sub_json_path.is_file()
+    assert sub_md_path.is_file()
+    sub_report = json.loads(sub_json_path.read_text(encoding="utf-8"))
+    assert sub_report["is_subset"] is True
+    assert sub_report["total_questions"] == 2
+    assert sub_report["completed_count"] == 2
+
+    # 3. Budget-halted run auto-generates Health Reports with pending questions
+    rc_budget = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "t6_budget",
+            "--max-calls",
+            "1",
+            "--max-concurrency",
+            "1",
+        ],
+        transport=transport,
+    )
+    assert rc_budget == EXIT_BUDGET_EXCEEDED
+    budget_report = json.loads(
+        (work_dir / "runs" / "t6_budget" / "health_report.json").read_text(encoding="utf-8")
+    )
+    assert budget_report["status"] == "budget_exceeded"
+    assert budget_report["completed_count"] == 1
+    assert budget_report["pending_count"] == 3
+    assert (work_dir / "runs" / "t6_budget" / "health_report.md").is_file()
+
+    # 4. Stage1-only run auto-generates Health Reports
+    rc_s1 = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "t6_stage1",
+            "--stage",
+            "stage1",
+        ],
+        transport=transport,
+    )
+    assert rc_s1 == EXIT_OK
+    assert (work_dir / "runs" / "t6_stage1" / "health_report.json").is_file()
+    assert (work_dir / "runs" / "t6_stage1" / "health_report.md").is_file()
+
+    # 5. Standalone `ttr report` regenerates both files (including custom output paths)
+    capsys.readouterr()
+    custom_json = tmp_path / "custom_report.json"
+    custom_md = tmp_path / "custom_report.md"
+    rc_rep = main(
+        [
+            "report",
+            "t6_full",
+            "--work-dir",
+            str(work_dir),
+            "--output-json",
+            str(custom_json),
+            "--output-md",
+            str(custom_md),
+        ]
+    )
+    assert rc_rep == EXIT_OK
+    assert custom_json.is_file()
+    assert custom_md.is_file()
+    rep_stdout = capsys.readouterr().out
+    assert "t6_full" in rep_stdout
+    for fname in forbidden:
+        assert fname not in rep_stdout
+
+
+def test_e2e_cli_compare_runs_outputs_markdown_and_json_without_filename_leaks(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dataset_dir, forbidden = _build_synthetic_dataset(tmp_path)
+    work_dir = tmp_path / "work"
+
+    stage1_payload = _make_fake_transport().role_responses[ModelRole.VISION_EXTRACT]
+    transport_a = FakeModelTransport(
+        role_responses={ModelRole.VISION_EXTRACT: stage1_payload},
+        question_responses={
+            "001": " 00123 ",
+            "002": "2024-03-01",
+            "003": "12345678901234567890",
+            "004": "{broken json",
+        },
+    )
+    rc_a = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "cmp_a",
+            "--no-export",
+        ],
+        transport=transport_a,
+    )
+    assert rc_a == EXIT_OK
+
+    transport_b = FakeModelTransport(
+        role_responses={ModelRole.VISION_EXTRACT: stage1_payload},
+        question_responses={
+            "001": "00123",
+            "002": "2024-03-02",
+            "003": "12345678901234567890",
+            "004": '{"north":200}',
+        },
+    )
+    rc_b = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset_dir),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work_dir),
+            "--run-id",
+            "cmp_b",
+            "--no-export",
+        ],
+        transport=transport_b,
+    )
+    assert rc_b == EXIT_OK
+
+    # Compare in Markdown
+    capsys.readouterr()
+    cmp_md_out = work_dir / "compare_a_b.md"
+    rc_cmp_md = main(
+        [
+            "compare",
+            "cmp_a",
+            "cmp_b",
+            "--work-dir",
+            str(work_dir),
+            "--output",
+            str(cmp_md_out),
+        ]
+    )
+    assert rc_cmp_md == EXIT_OK
+    md_stdout = capsys.readouterr().out
+    assert cmp_md_out.is_file()
+    assert "cmp_a" in md_stdout and "cmp_b" in md_stdout
+    assert "answer_changed" in md_stdout
+    assert "fixed" in md_stdout
+    for fname in forbidden:
+        assert fname not in md_stdout
+        assert fname not in cmp_md_out.read_text(encoding="utf-8")
+
+    # Compare in JSON
+    cmp_json_out = work_dir / "compare_a_b.json"
+    rc_cmp_json = main(
+        [
+            "compare",
+            "cmp_a",
+            "cmp_b",
+            "--work-dir",
+            str(work_dir),
+            "--format",
+            "json",
+            "--output",
+            str(cmp_json_out),
+        ]
+    )
+    assert rc_cmp_json == EXIT_OK
+    capsys.readouterr()
+    cmp_payload = json.loads(cmp_json_out.read_text(encoding="utf-8"))
+    assert cmp_payload["completed_count"]["run_a"] == 3
+    assert cmp_payload["completed_count"]["run_b"] == 4
+    assert cmp_payload["completed_count"]["delta"] == 1
+    assert cmp_payload["summary"]["unchanged"] == 2
+    assert cmp_payload["summary"]["answer_changed"] == 1
+    assert cmp_payload["summary"]["fixed"] == 1
+    assert [d["question_id"] for d in cmp_payload["diffs"]] == ["002", "004"]
+    for fname in forbidden:
+        assert fname not in cmp_json_out.read_text(encoding="utf-8")

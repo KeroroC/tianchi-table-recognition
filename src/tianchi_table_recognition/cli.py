@@ -14,8 +14,15 @@ from tianchi_table_recognition.gateway import (
     ComplianceError,
     ModelTransport,
 )
+from tianchi_table_recognition.io_utils import atomic_write_text
 from tianchi_table_recognition.models import RunStage, RunStatus
-from tianchi_table_recognition.pipeline import export_existing_run, run_pipeline
+from tianchi_table_recognition.pipeline import (
+    compare_existing_runs,
+    export_existing_run,
+    generate_run_health_report,
+    run_pipeline,
+)
+from tianchi_table_recognition.reporting import render_comparison_markdown
 from tianchi_table_recognition.run_store import RunResumeError
 from tianchi_table_recognition.submission import SubmissionGateError
 
@@ -77,6 +84,29 @@ def build_parser() -> argparse.ArgumentParser:
     export_parser.add_argument("--output", type=Path, default=None)
     export_parser.add_argument("--allow-partial", action="store_true")
 
+    report_parser = subparsers.add_parser(
+        "report", help="Generate or regenerate JSON and Markdown Health Reports for a Run"
+    )
+    report_parser.add_argument("run_ref", nargs="?", default=None, help="Run ID or directory path")
+    report_parser.add_argument("--run-id", type=str, default=None, help="Run ID to inspect")
+    report_parser.add_argument("--work-dir", type=Path, default=None)
+    report_parser.add_argument("--output-json", type=Path, default=None)
+    report_parser.add_argument("--output-md", type=Path, default=None)
+
+    compare_parser = subparsers.add_parser(
+        "compare", help="Compare Health Report metrics and Question answers across two Runs"
+    )
+    compare_parser.add_argument("run_a", type=str, help="Baseline Run ID or directory path")
+    compare_parser.add_argument("run_b", type=str, help="Candidate Run ID or directory path")
+    compare_parser.add_argument("--work-dir", type=Path, default=None)
+    compare_parser.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        help="Comparison output format",
+    )
+    compare_parser.add_argument("--output", type=Path, default=None)
+
     return parser
 
 
@@ -85,6 +115,18 @@ def _parse_ids(raw_ids: str | None) -> list[str] | None:
         return None
     parsed = [item.strip() for item in raw_ids.split(",") if item.strip()]
     return parsed or None
+
+
+def _resolve_report_run_ref(run_ref: str | None, run_id_flag: str | None) -> str:
+    if run_ref and run_id_flag and run_ref != run_id_flag:
+        raise ValueError(
+            f"Conflicting run references provided: positional {run_ref!r} "
+            f"vs --run-id {run_id_flag!r}"
+        )
+    resolved = run_id_flag or run_ref
+    if not resolved:
+        raise ValueError("A Run ID or Run directory path is required (positional or --run-id).")
+    return resolved
 
 
 def main(
@@ -97,11 +139,11 @@ def main(
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     overrides = CLIOverrides(
-        dataset_dir=args.dataset_dir,
-        questions_file=args.questions_file,
-        submission_template_file=args.template_file,
-        documents_dir=args.documents_dir,
-        work_dir=args.work_dir,
+        dataset_dir=getattr(args, "dataset_dir", None),
+        questions_file=getattr(args, "questions_file", None),
+        submission_template_file=getattr(args, "template_file", None),
+        documents_dir=getattr(args, "documents_dir", None),
+        work_dir=getattr(args, "work_dir", None),
         bailian_base_url=getattr(args, "bailian_base_url", None),
         vision_extract_model=getattr(args, "vision_extract_model", None),
         text_reason_model=getattr(args, "text_reason_model", None),
@@ -184,12 +226,43 @@ def main(
                 f"to {res.output_path}"
             )
             return EXIT_OK
+
+        if args.command == "report":
+            target_run = _resolve_report_run_ref(args.run_ref, args.run_id)
+            report_paths = generate_run_health_report(
+                config=config,
+                run_id=target_run,
+                output_json=args.output_json,
+                output_md=args.output_md,
+            )
+            print(
+                f"Generated Health Report for {report_paths.report.run_id}: "
+                f"json={report_paths.json_path}, md={report_paths.md_path}"
+            )
+            return EXIT_OK
+
+        if args.command == "compare":
+            comparison = compare_existing_runs(
+                config=config,
+                run_a=args.run_a,
+                run_b=args.run_b,
+            )
+            rendered = (
+                comparison.model_dump_json(indent=2)
+                if args.format == "json"
+                else render_comparison_markdown(comparison)
+            )
+            if args.output is not None:
+                atomic_write_text(args.output, rendered)
+            print(rendered)
+            return EXIT_OK
     except (
         SubmissionGateError,
         ComplianceError,
         DatasetSchemaError,
         FileNotFoundError,
         RunResumeError,
+        ValueError,
     ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_ERROR
