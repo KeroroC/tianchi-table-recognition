@@ -548,6 +548,32 @@ def test_missing_bbox_and_missing_page_degrade_safely_without_vision_calls(
     assert len(reqs) == 0
 
 
+def test_vision_verify_error_records_skip_reason_and_preserves_initial_result(
+    tmp_path: Path,
+) -> None:
+    page = _make_page(tmp_path)
+    artifact = _revenue_artifact(revenue_text="100", revenue_uncertain=True)
+
+    def handler(req: TransportRequest) -> TransportResponse:
+        if req.model_role == ModelRole.VISION_VERIFY:
+            raise RuntimeError("transient parse failure")
+        return TransportResponse(
+            content="100", prompt_tokens=10, completion_tokens=5, total_tokens=15
+        )
+
+    transport = FakeModelTransport(handler=handler)
+    res = _router(_make_gateway(tmp_path, transport)).solve(
+        _revenue_question("q_verr"),
+        [artifact],
+        preserved_pages=[page],
+    )
+    assert res.status == "ok"
+    assert res.answer == "100"
+    assert res.local_rerecognition_attempts == 0
+    assert res.local_rerecognition_skip_reason == "vision_verify_error"
+    assert res.local_rerecognition_corrected is False
+
+
 def test_budget_exceeded_propagates_from_local_rerecognition(tmp_path: Path) -> None:
     page = _make_page(tmp_path)
     artifact = _revenue_artifact(revenue_text=None, revenue_uncertain=True)

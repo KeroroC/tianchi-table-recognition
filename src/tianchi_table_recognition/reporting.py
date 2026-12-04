@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -232,16 +232,15 @@ def _parse_local_rerecognition(raw: Any) -> LocalRerecognitionMetrics:
     return metrics
 
 
-def _build_local_rerecognition_from_results(
-    results_by_id: Mapping[str, QuestionResult],
+def summarize_local_rerecognition(
+    results: Sequence[QuestionResult],
 ) -> LocalRerecognitionMetrics:
-    evaluated_count = len(results_by_id)
-    triggered_count = sum(1 for r in results_by_id.values() if r.local_rerecognition_attempts > 0)
-    total_attempts = sum(r.local_rerecognition_attempts for r in results_by_id.values())
-    corrected_count = sum(1 for r in results_by_id.values() if r.local_rerecognition_corrected)
-    skipped_count = sum(
-        1 for r in results_by_id.values() if r.local_rerecognition_skip_reason is not None
-    )
+    """Aggregate Layer 4 local re-recognition metrics from QuestionResult records."""
+    evaluated_count = len(results)
+    triggered_count = sum(1 for r in results if r.local_rerecognition_attempts > 0)
+    total_attempts = sum(r.local_rerecognition_attempts for r in results)
+    corrected_count = sum(1 for r in results if r.local_rerecognition_corrected)
+    skipped_count = sum(1 for r in results if r.local_rerecognition_skip_reason is not None)
     return LocalRerecognitionMetrics(
         enabled=True,
         evaluated_count=evaluated_count,
@@ -505,7 +504,7 @@ def build_health_report(store: RunStore) -> HealthReport:
             for res in results_by_id.values()
         )
         if lr_enabled_in_meta or has_lr_activity:
-            local_rerecognition = _build_local_rerecognition_from_results(results_by_id)
+            local_rerecognition = summarize_local_rerecognition(list(results_by_id.values()))
         else:
             local_rerecognition = LocalRerecognitionMetrics()
 

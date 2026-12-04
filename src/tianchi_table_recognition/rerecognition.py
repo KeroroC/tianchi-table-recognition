@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from enum import StrEnum
 from typing import Any
 
 from PIL import Image
@@ -40,6 +41,23 @@ from tianchi_table_recognition.text_matching import (
 
 DEFAULT_CROP_MAX_EDGE = 4096
 LOCAL_RERECOGNITION_STAGE = "stage2_local_rerecognition"
+
+
+class RerecognitionTrigger(StrEnum):
+    """Trigger reasons for Layer 4 local visual re-recognition."""
+
+    UNCERTAIN_CELL = "uncertain_cell"
+    VALIDATION_FAILED = "validation_failed"
+    HIGH_RISK_LOW_CONFIDENCE = "high_risk_low_confidence"
+
+
+class RerecognitionSkipReason(StrEnum):
+    """Safe degradation reasons when triggered local re-recognition cannot run."""
+
+    NO_TARGET_CELLS = "no_target_cells"
+    MISSING_PRESERVED_PAGE = "missing_preserved_page"
+    NO_USABLE_BBOX = "no_usable_bbox"
+    VISION_VERIFY_ERROR = "vision_verify_error"
 
 DEFAULT_LOCAL_RERECOGNITION_SYSTEM_PROMPT = (
     "You are an accurate visual cell verification assistant. Inspect ONLY the provided "
@@ -373,10 +391,10 @@ def _detect_triggers(
     triggers: list[str] = []
 
     if any(ref.cell.uncertain or ref.cell.text is None for ref in target_cells):
-        triggers.append("uncertain_cell")
+        triggers.append(RerecognitionTrigger.UNCERTAIN_CELL)
 
     if result.status != "ok" or bool(result.validation_errors) or result.answer is None:
-        triggers.append("validation_failed")
+        triggers.append(RerecognitionTrigger.VALIDATION_FAILED)
 
     if _is_high_risk_field(question, target_cells, result.answer):
         if question.question_type == QuestionType.EXTRACT:
@@ -384,10 +402,10 @@ def _detect_triggers(
                 if result.json_repaired or not _is_answer_grounded(
                     question, result.answer, located
                 ):
-                    triggers.append("high_risk_low_confidence")
+                    triggers.append(RerecognitionTrigger.HIGH_RISK_LOW_CONFIDENCE)
         elif question.question_type == QuestionType.THINKING:
             if result.fallback_no_python or result.python_retry_count > 0 or result.json_repaired:
-                triggers.append("high_risk_low_confidence")
+                triggers.append(RerecognitionTrigger.HIGH_RISK_LOW_CONFIDENCE)
 
     return tuple(triggers)
 
@@ -404,13 +422,35 @@ def _select_candidate_cells(
     )
     if uncertain_first:
         return uncertain_first[:max_cells]
-    if "validation_failed" in triggers or "high_risk_low_confidence" in triggers:
+    if (
+        RerecognitionTrigger.VALIDATION_FAILED in triggers
+        or RerecognitionTrigger.HIGH_RISK_LOW_CONFIDENCE in triggers
+    ):
         rest = sorted(
             target_cells,
             key=lambda ref: (-ref.relevance_score, ref.page_index, ref.cell.row, ref.cell.col),
         )
         return rest[:max_cells]
     return []
+
+
+def _has_croppable_box(
+    ref: _LocatedCellRef,
+    pages_by_index: dict[int, PreparedPage],
+    margin_px: int,
+) -> bool:
+    page = pages_by_index.get(ref.page_index)
+    if page is None:
+        return False
+    return (
+        _safe_crop_box(
+            ref.cell.bbox,
+            page_width=page.width,
+            page_height=page.height,
+            margin_px=margin_px,
+        )
+        is not None
+    )
 
 
 def _parse_vision_cell_response(raw_content: str) -> tuple[str | None, bool]:
@@ -526,7 +566,7 @@ class LocalRerecognizer:
             return initial_result.model_copy(
                 update={
                     "local_rerecognition_triggers": initial_triggers,
-                    "local_rerecognition_skip_reason": "no_target_cells",
+                    "local_rerecognition_skip_reason": RerecognitionSkipReason.NO_TARGET_CELLS,
                 }
             )
 
@@ -535,26 +575,17 @@ class LocalRerecognizer:
             return initial_result.model_copy(
                 update={
                     "local_rerecognition_triggers": initial_triggers,
-                    "local_rerecognition_skip_reason": "missing_preserved_page",
+                    "local_rerecognition_skip_reason": (
+                        RerecognitionSkipReason.MISSING_PRESERVED_PAGE
+                    ),
                 }
             )
 
-        has_usable_bbox = any(
-            (page := pages_by_index.get(ref.page_index)) is not None
-            and _safe_crop_box(
-                ref.cell.bbox,
-                page_width=page.width,
-                page_height=page.height,
-                margin_px=self._margin_px,
-            )
-            is not None
-            for ref in candidates
-        )
-        if not has_usable_bbox:
+        if not any(_has_croppable_box(ref, pages_by_index, self._margin_px) for ref in candidates):
             return initial_result.model_copy(
                 update={
                     "local_rerecognition_triggers": initial_triggers,
-                    "local_rerecognition_skip_reason": "no_usable_bbox",
+                    "local_rerecognition_skip_reason": RerecognitionSkipReason.NO_USABLE_BBOX,
                 }
             )
 
@@ -649,20 +680,13 @@ class LocalRerecognizer:
                     all_triggers.append(trig)
 
             croppable_still_uncertain = any(
-                ref.cell.uncertain or ref.cell.text is None
+                (ref.cell.uncertain or ref.cell.text is None)
+                and _has_croppable_box(ref, pages_by_index, self._margin_px)
                 for ref in _select_candidate_cells(
                     current_targets,
-                    current_triggers or ("uncertain_cell",),
+                    current_triggers or (RerecognitionTrigger.UNCERTAIN_CELL,),
                     max_cells=self._max_cells_per_round,
                 )
-                if (page := pages_by_index.get(ref.page_index)) is not None
-                and _safe_crop_box(
-                    ref.cell.bbox,
-                    page_width=page.width,
-                    page_height=page.height,
-                    margin_px=self._margin_px,
-                )
-                is not None
             )
             if (
                 current_result.status == "ok"
@@ -676,12 +700,15 @@ class LocalRerecognizer:
             and best_result.answer is not None
             and (initial_result.status != "ok" or best_result.answer != initial_result.answer)
         )
+        skip_reason = (
+            RerecognitionSkipReason.VISION_VERIFY_ERROR if attempts_done == 0 else None
+        )
         return best_result.model_copy(
             update={
                 "local_rerecognition_attempts": attempts_done,
                 "local_rerecognition_triggers": tuple(dict.fromkeys(all_triggers)),
                 "local_rerecognition_corrected": corrected,
-                "local_rerecognition_skip_reason": None,
+                "local_rerecognition_skip_reason": skip_reason,
                 "vision_verified": best_result.vision_verified or (attempts_done > 0),
             }
         )

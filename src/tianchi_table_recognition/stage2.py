@@ -309,8 +309,13 @@ class Stage2Router:
         preserved_pages: Sequence[PreparedPage] = (),
     ) -> QuestionResult:
         """Route a Question to extract, thinking, or structure Stage 2 solver."""
-        if question.question_type == QuestionType.EXTRACT:
-            initial = self._extract_solver.solve(question, artifacts)
+        text_solvers: dict[QuestionType, ExtractSolver | ThinkingSolver] = {
+            QuestionType.EXTRACT: self._extract_solver,
+            QuestionType.THINKING: self._thinking_solver,
+        }
+        text_solver = text_solvers.get(question.question_type)
+        if text_solver is not None:
+            initial = text_solver.solve(question, artifacts)
             if self._rerecognizer is None:
                 return initial
             return self._rerecognizer.verify_and_refine(
@@ -318,18 +323,7 @@ class Stage2Router:
                 artifacts=artifacts,
                 preserved_pages=preserved_pages,
                 initial_result=initial,
-                re_solve=lambda updated: self._extract_solver.solve(question, updated),
-            )
-        if question.question_type == QuestionType.THINKING:
-            initial = self._thinking_solver.solve(question, artifacts)
-            if self._rerecognizer is None:
-                return initial
-            return self._rerecognizer.verify_and_refine(
-                question=question,
-                artifacts=artifacts,
-                preserved_pages=preserved_pages,
-                initial_result=initial,
-                re_solve=lambda updated: self._thinking_solver.solve(question, updated),
+                re_solve=lambda updated: text_solver.solve(question, updated),
             )
         if question.question_type == QuestionType.STRUCTURE:
             return self._structure_solver.solve(

@@ -36,6 +36,7 @@ from tianchi_table_recognition.reporting import (
     RunComparison,
     compare_runs,
     resolve_run_store,
+    summarize_local_rerecognition,
     write_health_reports,
 )
 from tianchi_table_recognition.rerecognition import LocalRerecognizer
@@ -317,29 +318,18 @@ def _finalize_run_state(
     solver_path_counts: dict[str, int] = {}
     fallback_no_python_ids: list[str] = []
     vision_verified_count = 0
-    evaluated_count = 0
-    triggered_count = 0
-    total_attempts = 0
-    corrected_count = 0
-    skipped_rerec_count = 0
+    evaluated_results: list[QuestionResult] = []
     for qid in ordered_ids:
         res = results_by_id.get(qid)
         if res is None:
             continue
-        evaluated_count += 1
+        evaluated_results.append(res)
         if res.solver_path:
             solver_path_counts[res.solver_path] = solver_path_counts.get(res.solver_path, 0) + 1
         if res.fallback_no_python:
             fallback_no_python_ids.append(qid)
         if res.vision_verified:
             vision_verified_count += 1
-        if res.local_rerecognition_attempts > 0:
-            triggered_count += 1
-            total_attempts += res.local_rerecognition_attempts
-        if res.local_rerecognition_corrected:
-            corrected_count += 1
-        if res.local_rerecognition_skip_reason is not None:
-            skipped_rerec_count += 1
 
     run_meta["stage2_summary"] = {
         "solver_path_counts": solver_path_counts,
@@ -348,20 +338,9 @@ def _finalize_run_state(
         "vision_verified_count": vision_verified_count,
     }
     if local_rerecognition_enabled:
-        run_meta["local_rerecognition"] = {
-            "enabled": True,
-            "evaluated_count": evaluated_count,
-            "triggered_count": triggered_count,
-            "total_attempts": total_attempts,
-            "corrected_count": corrected_count,
-            "skipped_count": skipped_rerec_count,
-            "trigger_rate": round(triggered_count / evaluated_count, 6)
-            if evaluated_count > 0
-            else None,
-            "correction_rate": round(corrected_count / triggered_count, 6)
-            if triggered_count > 0
-            else None,
-        }
+        run_meta["local_rerecognition"] = summarize_local_rerecognition(
+            evaluated_results
+        ).model_dump(mode="json")
     run_meta["status"] = status.value
     run_meta["updated_at"] = datetime.now(UTC).isoformat()
     run_meta["calls_used"] = gateway.calls_used
