@@ -93,7 +93,7 @@ class TokenUsageSummary(BaseModel):
 
 
 class LocalRerecognitionMetrics(BaseModel):
-    """Extensible slot for Phase 2 bbox local re-recognition metrics."""
+    """Metrics for Layer 4 bbox-driven 2x/4x local visual re-recognition."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -101,6 +101,10 @@ class LocalRerecognitionMetrics(BaseModel):
     evaluated_count: int | None = None
     triggered_count: int | None = None
     trigger_rate: float | None = None
+    total_attempts: int | None = None
+    corrected_count: int | None = None
+    correction_rate: float | None = None
+    skipped_count: int | None = None
 
 
 class SubtotalCheckMetrics(BaseModel):
@@ -209,12 +213,44 @@ def _parse_rate_slot[ModelT: BaseModel](
 
 
 def _parse_local_rerecognition(raw: Any) -> LocalRerecognitionMetrics:
-    return _parse_rate_slot(
+    metrics = _parse_rate_slot(
         raw,
         LocalRerecognitionMetrics,
         num_field="triggered_count",
         denom_field="evaluated_count",
         rate_field="trigger_rate",
+    )
+    if (
+        metrics.correction_rate is None
+        and metrics.triggered_count is not None
+        and metrics.triggered_count > 0
+        and metrics.corrected_count is not None
+    ):
+        return metrics.model_copy(
+            update={"correction_rate": _safe_rate(metrics.corrected_count, metrics.triggered_count)}
+        )
+    return metrics
+
+
+def _build_local_rerecognition_from_results(
+    results_by_id: Mapping[str, QuestionResult],
+) -> LocalRerecognitionMetrics:
+    evaluated_count = len(results_by_id)
+    triggered_count = sum(1 for r in results_by_id.values() if r.local_rerecognition_attempts > 0)
+    total_attempts = sum(r.local_rerecognition_attempts for r in results_by_id.values())
+    corrected_count = sum(1 for r in results_by_id.values() if r.local_rerecognition_corrected)
+    skipped_count = sum(
+        1 for r in results_by_id.values() if r.local_rerecognition_skip_reason is not None
+    )
+    return LocalRerecognitionMetrics(
+        enabled=True,
+        evaluated_count=evaluated_count,
+        triggered_count=triggered_count,
+        trigger_rate=_safe_rate(triggered_count, evaluated_count),
+        total_attempts=total_attempts,
+        corrected_count=corrected_count,
+        correction_rate=_safe_rate(corrected_count, triggered_count),
+        skipped_count=skipped_count,
     )
 
 
@@ -456,6 +492,23 @@ def build_health_report(store: RunStore) -> HealthReport:
     fallback_overall_rate = _safe_rate(fallback_count, evaluated_count) or 0.0
     completion_rate = _safe_rate(completed_count, total_questions) or 0.0
 
+    raw_lr = meta.get("local_rerecognition")
+    if isinstance(raw_lr, Mapping):
+        local_rerecognition = _parse_local_rerecognition(raw_lr)
+    else:
+        stage2_opts = meta.get("stage2_options")
+        lr_enabled_in_meta = isinstance(stage2_opts, Mapping) and bool(
+            stage2_opts.get("enable_local_rerecognition")
+        )
+        has_lr_activity = any(
+            res.local_rerecognition_attempts > 0 or res.local_rerecognition_skip_reason is not None
+            for res in results_by_id.values()
+        )
+        if lr_enabled_in_meta or has_lr_activity:
+            local_rerecognition = _build_local_rerecognition_from_results(results_by_id)
+        else:
+            local_rerecognition = LocalRerecognitionMetrics()
+
     return HealthReport(
         run_id=run_id,
         generated_at=datetime.now(UTC).isoformat(),
@@ -485,7 +538,7 @@ def build_health_report(store: RunStore) -> HealthReport:
         fallback_no_python_ids=fallback_no_python_ids,
         solver_path_counts=dict(sorted(solver_path_counts.items())),
         vision_verified_count=vision_verified_count,
-        local_rerecognition=_parse_local_rerecognition(meta.get("local_rerecognition")),
+        local_rerecognition=local_rerecognition,
         subtotal_check=_parse_subtotal_check(meta.get("subtotal_check")),
         token_usage=_aggregate_token_usage(ledger_entries),
     )
@@ -575,10 +628,16 @@ def render_health_report_markdown(report: HealthReport) -> str:
     )
     lr = report.local_rerecognition
     if lr.enabled:
+        if lr.corrected_count is not None:
+            details = (
+                f"{lr.triggered_count}/{lr.evaluated_count} triggered, "
+                f"{lr.corrected_count}/{lr.triggered_count} corrected "
+                f"({_fmt_pct(lr.correction_rate)})"
+            )
+        else:
+            details = f"{lr.triggered_count}/{lr.evaluated_count} triggered"
         lines.append(
-            f"| Local Re-recognition | enabled | "
-            f"{lr.triggered_count}/{lr.evaluated_count} triggered | "
-            f"{_fmt_pct(lr.trigger_rate)} |"
+            f"| Local Re-recognition | enabled | {details} | {_fmt_pct(lr.trigger_rate)} |"
         )
     else:
         lines.append("| Local Re-recognition | Not enabled (Phase 2 slot) | - | N/A |")
@@ -772,6 +831,7 @@ class RunComparison(BaseModel):
     strict_json_pass_rate: MetricDelta
     format_pass_rates: dict[str, MetricDelta]
     local_rerecognition_trigger_rate: MetricDelta
+    local_rerecognition_correction_rate: MetricDelta = Field(default_factory=MetricDelta)
     subtotal_check_pass_rate: MetricDelta
     total_calls: IntMetricDelta
     total_tokens: IntMetricDelta
@@ -959,6 +1019,10 @@ def compare_runs(store_a: RunStore, store_b: RunStore) -> RunComparison:
             report_a.local_rerecognition.trigger_rate,
             report_b.local_rerecognition.trigger_rate,
         ),
+        local_rerecognition_correction_rate=_float_delta(
+            report_a.local_rerecognition.correction_rate,
+            report_b.local_rerecognition.correction_rate,
+        ),
         subtotal_check_pass_rate=_float_delta(
             report_a.subtotal_check.pass_rate,
             report_b.subtotal_check.pass_rate,
@@ -1064,6 +1128,10 @@ def render_comparison_markdown(comparison: RunComparison) -> str:
             f"{_fmt_pct(comparison.local_rerecognition_trigger_rate.run_a)} | "
             f"{_fmt_pct(comparison.local_rerecognition_trigger_rate.run_b)} | "
             f"{_fmt_signed_pct(comparison.local_rerecognition_trigger_rate.delta)} |",
+            f"| Local Re-recognition Correction Rate | "
+            f"{_fmt_pct(comparison.local_rerecognition_correction_rate.run_a)} | "
+            f"{_fmt_pct(comparison.local_rerecognition_correction_rate.run_b)} | "
+            f"{_fmt_signed_pct(comparison.local_rerecognition_correction_rate.delta)} |",
             f"| Subtotal Check Pass Rate | "
             f"{_fmt_pct(comparison.subtotal_check_pass_rate.run_a)} | "
             f"{_fmt_pct(comparison.subtotal_check_pass_rate.run_b)} | "

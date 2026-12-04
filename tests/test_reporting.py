@@ -560,3 +560,104 @@ def test_resolve_run_store_accepts_run_id_or_directory_path(tmp_path: Path) -> N
 
     assert resolve_run_store(work_dir, "by_id").run_dir == work_dir / "runs" / "by_id"
     assert resolve_run_store(work_dir, str(direct_dir)).run_dir == direct_dir
+
+
+def test_local_rerecognition_correction_rate_fallback_and_compare_delta(tmp_path: Path) -> None:
+    store_meta = _seed_run(
+        tmp_path / "runs" / "r_lr_meta",
+        run_id="r_lr_meta",
+        results=[
+            QuestionResult(
+                question_id="q01",
+                document_key="doc_alpha1111111111",
+                question_type=QuestionType.EXTRACT,
+                answer_format=AnswerFormat.NUMBER,
+                status="ok",
+                answer="100",
+            )
+        ],
+        meta_overrides={
+            "local_rerecognition": {
+                "enabled": True,
+                "evaluated_count": 10,
+                "triggered_count": 4,
+                "total_attempts": 5,
+                "corrected_count": 3,
+                "skipped_count": 1,
+            }
+        },
+    )
+    report_meta = build_health_report(store_meta)
+    assert report_meta.local_rerecognition.enabled is True
+    assert report_meta.local_rerecognition.trigger_rate == 0.4
+    assert report_meta.local_rerecognition.corrected_count == 3
+    assert report_meta.local_rerecognition.correction_rate == 0.75
+    assert report_meta.local_rerecognition.skipped_count == 1
+    assert report_meta.local_rerecognition.total_attempts == 5
+
+    md_meta = render_health_report_markdown(report_meta)
+    assert "40.00%" in md_meta
+    assert "75.00%" in md_meta
+
+    store_fallback = _seed_run(
+        tmp_path / "runs" / "r_lr_fb",
+        run_id="r_lr_fb",
+        results=[
+            QuestionResult(
+                question_id="q01",
+                document_key="doc_alpha1111111111",
+                question_type=QuestionType.EXTRACT,
+                answer_format=AnswerFormat.NUMBER,
+                status="ok",
+                answer="100",
+                local_rerecognition_attempts=1,
+                local_rerecognition_triggers=("uncertain_cell",),
+                local_rerecognition_corrected=True,
+            ),
+            QuestionResult(
+                question_id="q02",
+                document_key="doc_alpha1111111111",
+                question_type=QuestionType.EXTRACT,
+                answer_format=AnswerFormat.NUMBER,
+                status="ok",
+                answer="200",
+                local_rerecognition_attempts=2,
+                local_rerecognition_triggers=("validation_failed",),
+                local_rerecognition_corrected=False,
+            ),
+            QuestionResult(
+                question_id="q03",
+                document_key="doc_alpha1111111111",
+                question_type=QuestionType.EXTRACT,
+                answer_format=AnswerFormat.STRING,
+                status="ok",
+                answer="ok",
+            ),
+            QuestionResult(
+                question_id="q04",
+                document_key="doc_alpha1111111111",
+                question_type=QuestionType.EXTRACT,
+                answer_format=AnswerFormat.STRING,
+                status="ok",
+                answer="skip",
+                local_rerecognition_skip_reason="no_usable_bbox",
+            ),
+        ],
+        meta_overrides={"stage2_options": {"enable_local_rerecognition": True}},
+    )
+    report_fb = build_health_report(store_fallback)
+    assert report_fb.local_rerecognition.enabled is True
+    assert report_fb.local_rerecognition.evaluated_count == 4
+    assert report_fb.local_rerecognition.triggered_count == 2
+    assert report_fb.local_rerecognition.total_attempts == 3
+    assert report_fb.local_rerecognition.corrected_count == 1
+    assert report_fb.local_rerecognition.skipped_count == 1
+    assert report_fb.local_rerecognition.trigger_rate == 0.5
+    assert report_fb.local_rerecognition.correction_rate == 0.5
+
+    cmp = compare_runs(store_fallback, store_meta)
+    assert cmp.local_rerecognition_correction_rate.run_a == 0.5
+    assert cmp.local_rerecognition_correction_rate.run_b == 0.75
+    assert cmp.local_rerecognition_correction_rate.delta == 0.25
+    cmp_md = render_comparison_markdown(cmp)
+    assert "75.00%" in cmp_md

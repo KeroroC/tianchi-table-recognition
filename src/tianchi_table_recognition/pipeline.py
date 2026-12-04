@@ -38,6 +38,7 @@ from tianchi_table_recognition.reporting import (
     resolve_run_store,
     write_health_reports,
 )
+from tianchi_table_recognition.rerecognition import LocalRerecognizer
 from tianchi_table_recognition.run_store import (
     RESULTS_ADAPTER,
     RunResumeError,
@@ -300,6 +301,7 @@ def _finalize_run_state(
     gateway: ModelGateway,
     status: RunStatus,
     budget_error: BudgetExceededError | None,
+    local_rerecognition_enabled: bool = False,
 ) -> _FinalizedRunState:
     ordered_ids = [q.id for q in questions]
     store.flush_results(results_by_id, ordered_ids=ordered_ids)
@@ -315,16 +317,29 @@ def _finalize_run_state(
     solver_path_counts: dict[str, int] = {}
     fallback_no_python_ids: list[str] = []
     vision_verified_count = 0
+    evaluated_count = 0
+    triggered_count = 0
+    total_attempts = 0
+    corrected_count = 0
+    skipped_rerec_count = 0
     for qid in ordered_ids:
         res = results_by_id.get(qid)
         if res is None:
             continue
+        evaluated_count += 1
         if res.solver_path:
             solver_path_counts[res.solver_path] = solver_path_counts.get(res.solver_path, 0) + 1
         if res.fallback_no_python:
             fallback_no_python_ids.append(qid)
         if res.vision_verified:
             vision_verified_count += 1
+        if res.local_rerecognition_attempts > 0:
+            triggered_count += 1
+            total_attempts += res.local_rerecognition_attempts
+        if res.local_rerecognition_corrected:
+            corrected_count += 1
+        if res.local_rerecognition_skip_reason is not None:
+            skipped_rerec_count += 1
 
     run_meta["stage2_summary"] = {
         "solver_path_counts": solver_path_counts,
@@ -332,6 +347,21 @@ def _finalize_run_state(
         "fallback_no_python_ids": fallback_no_python_ids,
         "vision_verified_count": vision_verified_count,
     }
+    if local_rerecognition_enabled:
+        run_meta["local_rerecognition"] = {
+            "enabled": True,
+            "evaluated_count": evaluated_count,
+            "triggered_count": triggered_count,
+            "total_attempts": total_attempts,
+            "corrected_count": corrected_count,
+            "skipped_count": skipped_rerec_count,
+            "trigger_rate": round(triggered_count / evaluated_count, 6)
+            if evaluated_count > 0
+            else None,
+            "correction_rate": round(corrected_count / triggered_count, 6)
+            if triggered_count > 0
+            else None,
+        }
     run_meta["status"] = status.value
     run_meta["updated_at"] = datetime.now(UTC).isoformat()
     run_meta["calls_used"] = gateway.calls_used
@@ -447,7 +477,17 @@ def run_pipeline(
     page_store = OriginalPageStore(cache_dir)
     extractor = VisionPageExtractor(gateway=gateway)
     validator = AnswerValidator(gateway=gateway)
-    solver = Stage2Router(gateway=gateway, validator=validator)
+    rerecognizer = (
+        LocalRerecognizer(
+            gateway=gateway,
+            max_attempts=config.local_rerecognition_max_attempts,
+            margin_px=config.local_rerecognition_margin_px,
+            max_cells_per_round=config.local_rerecognition_max_cells_per_round,
+        )
+        if config.enable_local_rerecognition
+        else None
+    )
+    solver = Stage2Router(gateway=gateway, validator=validator, rerecognizer=rerecognizer)
     preprocessing_options = Stage1PreprocessingOptions(
         enable_image_enhancement=config.enable_image_enhancement,
         enable_table_region_crop=config.enable_table_region_crop,
@@ -464,6 +504,12 @@ def run_pipeline(
         "enable_image_enhancement": preprocessing_options.enable_image_enhancement,
         "enable_table_region_crop": preprocessing_options.enable_table_region_crop,
         "preprocessing_hash": preprocessing_options.cache_fingerprint(),
+    }
+    run_meta["stage2_options"] = {
+        "enable_local_rerecognition": config.enable_local_rerecognition,
+        "local_rerecognition_max_attempts": config.local_rerecognition_max_attempts,
+        "local_rerecognition_margin_px": config.local_rerecognition_margin_px,
+        "local_rerecognition_max_cells_per_round": config.local_rerecognition_max_cells_per_round,
     }
 
     questions_by_doc: dict[str, list[Question]] = {}
@@ -538,6 +584,7 @@ def run_pipeline(
             gateway=gateway,
             status=halt_status,
             budget_error=budget_error,
+            local_rerecognition_enabled=config.enable_local_rerecognition,
         )
         return _build_summary(
             run_id=active_run_id,
@@ -639,6 +686,7 @@ def run_pipeline(
         gateway=gateway,
         status=final_status,
         budget_error=budget_error,
+        local_rerecognition_enabled=config.enable_local_rerecognition,
     )
 
     submission_result: SubmissionExportResult | None = None

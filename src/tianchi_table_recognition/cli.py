@@ -67,6 +67,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Enable Layer 2 layout detection and TableRegion cropping before Stage 1 extraction",
     )
+    run_parser.add_argument(
+        "--local-rerecognition",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable Layer 4 bbox-driven 2x/4x local visual re-recognition in Stage 2",
+    )
+    run_parser.add_argument("--local-rerecognition-max-attempts", type=int, default=None)
     run_parser.add_argument("--max-concurrency", type=int, default=None)
     run_parser.add_argument("--max-retries", type=int, default=None)
     run_parser.add_argument("--retry-base-delay", type=float, default=None)
@@ -169,6 +176,8 @@ def main(
         max_calls=getattr(args, "max_calls", None),
         enable_image_enhancement=getattr(args, "image_enhancement", None),
         enable_table_region_crop=getattr(args, "table_region_crop", None),
+        enable_local_rerecognition=getattr(args, "local_rerecognition", None),
+        local_rerecognition_max_attempts=getattr(args, "local_rerecognition_max_attempts", None),
     )
     config = load_config(cli_overrides=overrides)
 

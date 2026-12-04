@@ -37,6 +37,10 @@ def test_load_config_reads_repo_defaults() -> None:
     assert cfg.clahe_clip_limit == 2.0
     assert cfg.clahe_tile_grid_size == 8
     assert cfg.table_region_margin_px == 12
+    assert cfg.enable_local_rerecognition is False
+    assert cfg.local_rerecognition_max_attempts == 2
+    assert cfg.local_rerecognition_margin_px == 8
+    assert cfg.local_rerecognition_max_cells_per_round == 3
 
 
 def test_env_overrides_repo_defaults(tmp_path: Path) -> None:
@@ -165,4 +169,35 @@ def test_layer1_and_layer2_env_and_cli_overrides() -> None:
 
     with pytest.raises(ValueError, match="TTR_ENABLE_IMAGE_ENHANCEMENT"):
         load_config(env={"TTR_ENABLE_IMAGE_ENHANCEMENT": "maybe"})
+
+
+def test_layer4_local_rerecognition_env_and_cli_overrides() -> None:
+    env = {
+        "TTR_ENABLE_LOCAL_RERECOGNITION": "true",
+        "TTR_LOCAL_RERECOGNITION_MAX_ATTEMPTS": "3",
+        "TTR_LOCAL_RERECOGNITION_MARGIN_PX": "12",
+        "TTR_LOCAL_RERECOGNITION_MAX_CELLS_PER_ROUND": "4",
+    }
+    cfg_env = load_config(env=env)
+    assert cfg_env.enable_local_rerecognition is True
+    assert cfg_env.local_rerecognition_max_attempts == 3
+    assert cfg_env.local_rerecognition_margin_px == 12
+    assert cfg_env.local_rerecognition_max_cells_per_round == 4
+
+    cfg_cli = load_config(
+        env=env,
+        cli_overrides=CLIOverrides(
+            enable_local_rerecognition=False,
+            local_rerecognition_max_attempts=1,
+            local_rerecognition_margin_px=4,
+            local_rerecognition_max_cells_per_round=2,
+        ),
+    )
+    assert cfg_cli.enable_local_rerecognition is False
+    assert cfg_cli.local_rerecognition_max_attempts == 1
+    assert cfg_cli.local_rerecognition_margin_px == 4
+    assert cfg_cli.local_rerecognition_max_cells_per_round == 2
+
+    with pytest.raises(ValueError, match="TTR_ENABLE_LOCAL_RERECOGNITION"):
+        load_config(env={"TTR_ENABLE_LOCAL_RERECOGNITION": "invalid"})
 

@@ -19,6 +19,10 @@ low_res_upscale_factor = 2
 clahe_clip_limit = 2.0
 clahe_tile_grid_size = 8
 table_region_margin_px = 12
+enable_local_rerecognition = false
+local_rerecognition_max_attempts = 2
+local_rerecognition_margin_px = 8
+local_rerecognition_max_cells_per_round = 3
 
 [model_roles]
 vision_extract = "qwen-vl-max"

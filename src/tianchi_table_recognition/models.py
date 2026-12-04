@@ -403,3 +403,7 @@ class QuestionResult(BaseModel):
     fallback_no_python: bool = False
     python_retry_count: int = Field(default=0, ge=0)
     vision_verified: bool = False
+    local_rerecognition_attempts: int = Field(default=0, ge=0)
+    local_rerecognition_triggers: tuple[str, ...] = ()
+    local_rerecognition_corrected: bool = False
+    local_rerecognition_skip_reason: str | None = None

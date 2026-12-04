@@ -16,6 +16,7 @@ from tianchi_table_recognition.models import (
     SolverPath,
 )
 from tianchi_table_recognition.preprocessing import PreparedPage
+from tianchi_table_recognition.rerecognition import LocalRerecognizer
 from tianchi_table_recognition.sandbox import PythonSandbox, SandboxResult, extract_python_code
 from tianchi_table_recognition.structure import StructureSolver
 from tianchi_table_recognition.validator import AnswerValidator, validate_and_build_result
@@ -278,9 +279,11 @@ class Stage2Router:
         validator: AnswerValidator | None = None,
         locator: TableLocator | None = None,
         sandbox: PythonSandbox | None = None,
+        rerecognizer: LocalRerecognizer | None = None,
     ) -> None:
         shared_validator = validator or AnswerValidator(gateway=gateway)
         shared_locator = locator or TableLocator()
+        self._rerecognizer = rerecognizer
         self._extract_solver = ExtractSolver(
             gateway=gateway,
             validator=shared_validator,
@@ -307,9 +310,27 @@ class Stage2Router:
     ) -> QuestionResult:
         """Route a Question to extract, thinking, or structure Stage 2 solver."""
         if question.question_type == QuestionType.EXTRACT:
-            return self._extract_solver.solve(question, artifacts)
+            initial = self._extract_solver.solve(question, artifacts)
+            if self._rerecognizer is None:
+                return initial
+            return self._rerecognizer.verify_and_refine(
+                question=question,
+                artifacts=artifacts,
+                preserved_pages=preserved_pages,
+                initial_result=initial,
+                re_solve=lambda updated: self._extract_solver.solve(question, updated),
+            )
         if question.question_type == QuestionType.THINKING:
-            return self._thinking_solver.solve(question, artifacts)
+            initial = self._thinking_solver.solve(question, artifacts)
+            if self._rerecognizer is None:
+                return initial
+            return self._rerecognizer.verify_and_refine(
+                question=question,
+                artifacts=artifacts,
+                preserved_pages=preserved_pages,
+                initial_result=initial,
+                re_solve=lambda updated: self._thinking_solver.solve(question, updated),
+            )
         if question.question_type == QuestionType.STRUCTURE:
             return self._structure_solver.solve(
                 question,

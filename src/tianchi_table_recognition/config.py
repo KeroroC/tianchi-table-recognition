@@ -54,6 +54,10 @@ class CLIOverrides(BaseModel):
     clahe_clip_limit: float | None = None
     clahe_tile_grid_size: int | None = None
     table_region_margin_px: int | None = None
+    enable_local_rerecognition: bool | None = None
+    local_rerecognition_max_attempts: int | None = None
+    local_rerecognition_margin_px: int | None = None
+    local_rerecognition_max_cells_per_round: int | None = None
 
 
 class AppConfig(BaseModel):
@@ -87,6 +91,10 @@ class AppConfig(BaseModel):
     clahe_clip_limit: float = Field(default=2.0, gt=0.0)
     clahe_tile_grid_size: int = Field(default=8, ge=2, le=32)
     table_region_margin_px: int = Field(default=12, ge=0, le=128)
+    enable_local_rerecognition: bool = False
+    local_rerecognition_max_attempts: int = Field(default=2, ge=1, le=5)
+    local_rerecognition_margin_px: int = Field(default=8, ge=0, le=128)
+    local_rerecognition_max_cells_per_round: int = Field(default=3, ge=1, le=10)
 
     def resolve_dataset_path(self, raw_path: Path) -> Path:
         """Resolve a relative dataset path against dataset_dir if configured."""
@@ -175,6 +183,9 @@ def _apply_env(
         "TTR_LOW_RES_UPSCALE_FACTOR": "low_res_upscale_factor",
         "TTR_CLAHE_TILE_GRID_SIZE": "clahe_tile_grid_size",
         "TTR_TABLE_REGION_MARGIN_PX": "table_region_margin_px",
+        "TTR_LOCAL_RERECOGNITION_MAX_ATTEMPTS": "local_rerecognition_max_attempts",
+        "TTR_LOCAL_RERECOGNITION_MARGIN_PX": "local_rerecognition_margin_px",
+        "TTR_LOCAL_RERECOGNITION_MAX_CELLS_PER_ROUND": "local_rerecognition_max_cells_per_round",
     }
     for env_key, target_key in int_keys.items():
         if raw := env_map.get(env_key):
@@ -193,6 +204,7 @@ def _apply_env(
     bool_keys = {
         "TTR_ENABLE_IMAGE_ENHANCEMENT": "enable_image_enhancement",
         "TTR_ENABLE_TABLE_REGION_CROP": "enable_table_region_crop",
+        "TTR_ENABLE_LOCAL_RERECOGNITION": "enable_local_rerecognition",
     }
     for env_key, target_key in bool_keys.items():
         if env_key in env_map and env_map[env_key].strip() != "":
@@ -227,6 +239,10 @@ def _apply_cli(
         ("clahe_clip_limit", cli.clahe_clip_limit),
         ("clahe_tile_grid_size", cli.clahe_tile_grid_size),
         ("table_region_margin_px", cli.table_region_margin_px),
+        ("enable_local_rerecognition", cli.enable_local_rerecognition),
+        ("local_rerecognition_max_attempts", cli.local_rerecognition_max_attempts),
+        ("local_rerecognition_margin_px", cli.local_rerecognition_margin_px),
+        ("local_rerecognition_max_cells_per_round", cli.local_rerecognition_max_cells_per_round),
     ]
     for target_key, val in cli_map:
         if val is not None:
@@ -274,6 +290,12 @@ def load_config(
         "clahe_clip_limit": raw.get("clahe_clip_limit", 2.0),
         "clahe_tile_grid_size": raw.get("clahe_tile_grid_size", 8),
         "table_region_margin_px": raw.get("table_region_margin_px", 12),
+        "enable_local_rerecognition": bool(raw.get("enable_local_rerecognition", False)),
+        "local_rerecognition_max_attempts": raw.get("local_rerecognition_max_attempts", 2),
+        "local_rerecognition_margin_px": raw.get("local_rerecognition_margin_px", 8),
+        "local_rerecognition_max_cells_per_round": raw.get(
+            "local_rerecognition_max_cells_per_round", 3
+        ),
     }
 
     raw_roles = raw.get("model_roles", {})
@@ -320,4 +342,10 @@ def load_config(
         clahe_clip_limit=float(values["clahe_clip_limit"]),
         clahe_tile_grid_size=int(values["clahe_tile_grid_size"]),
         table_region_margin_px=int(values["table_region_margin_px"]),
+        enable_local_rerecognition=bool(values["enable_local_rerecognition"]),
+        local_rerecognition_max_attempts=int(values["local_rerecognition_max_attempts"]),
+        local_rerecognition_margin_px=int(values["local_rerecognition_margin_px"]),
+        local_rerecognition_max_cells_per_round=int(
+            values["local_rerecognition_max_cells_per_round"]
+        ),
     )
