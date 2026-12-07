@@ -262,6 +262,7 @@ def test_build_health_report_computes_formats_warnings_fallback_and_role_costs(
     assert report.token_usage.total_tokens == 1800
     assert report.token_usage.estimated_cost_cny == round(0.0048 + 0.00216, 8)
     assert set(report.token_usage.by_model_role) == {
+        "ocr",
         "vision_extract",
         "vision_verify",
         "vision_triage",

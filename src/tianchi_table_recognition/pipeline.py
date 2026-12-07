@@ -55,7 +55,6 @@ from tianchi_table_recognition.stage1 import (
     DocumentExtractionResult,
     PageArtifactCache,
     Stage1PreprocessingOptions,
-    VisionPageExtractor,
     extract_document,
 )
 from tianchi_table_recognition.stage2 import Stage2Router
@@ -466,7 +465,6 @@ def run_pipeline(
     cache_dir = config.work_dir / "cache"
     cache = PageArtifactCache(cache_dir)
     page_store = OriginalPageStore(cache_dir)
-    extractor = VisionPageExtractor(gateway=gateway)
     validator = AnswerValidator(gateway=gateway)
     rerecognizer = LocalRerecognizer(
         gateway=gateway,
@@ -492,6 +490,7 @@ def run_pipeline(
         layout=LayoutAnalysisConfig(margin_px=config.table_region_margin_px),
     )
     run_meta["stage1_options"] = {
+        "extraction_strategy": config.extraction_strategy,
         "enable_image_enhancement": preprocessing_options.enable_image_enhancement,
         "enable_table_region_crop": preprocessing_options.enable_table_region_crop,
         "preprocessing_hash": preprocessing_options.cache_fingerprint(),
@@ -527,7 +526,6 @@ def run_pipeline(
             cache=cache,
             questions=questions_by_doc.get(doc_ref.document_key, ()),
             page_store=page_store,
-            extractor=extractor,
             pdf_render_dpi=config.pdf_render_dpi,
             pdf_triage_page_threshold=config.pdf_triage_page_threshold,
             pdf_triage_thumbnail_dpi=config.pdf_triage_thumbnail_dpi,

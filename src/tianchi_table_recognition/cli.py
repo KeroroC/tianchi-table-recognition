@@ -15,7 +15,13 @@ from tianchi_table_recognition.gateway import (
     ModelTransport,
 )
 from tianchi_table_recognition.io_utils import atomic_write_text
-from tianchi_table_recognition.models import RunStage, RunStatus, VerificationMode, VoteFallback
+from tianchi_table_recognition.models import (
+    ExtractionStrategy,
+    RunStage,
+    RunStatus,
+    VerificationMode,
+    VoteFallback,
+)
 from tianchi_table_recognition.pipeline import (
     compare_existing_runs,
     export_existing_run,
@@ -52,6 +58,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_dataset_args(run_parser)
     run_parser.add_argument("--bailian-base-url", type=str, default=None)
     run_parser.add_argument("--vision-extract-model", type=str, default=None)
+    run_parser.add_argument(
+        "--extraction-strategy", choices=list(ExtractionStrategy),
+        help="Use Qwen-VL alone (vlm) or DashScope OCR text with Qwen-VL structure (ocr_vlm)",
+    )
     run_parser.add_argument("--text-reason-model", type=str, default=None)
     run_parser.add_argument("--pdf-render-dpi", type=int, default=None)
     run_parser.add_argument("--pdf-triage-page-threshold", type=int, default=None)
@@ -174,6 +184,7 @@ def main(
         work_dir=getattr(args, "work_dir", None),
         bailian_base_url=getattr(args, "bailian_base_url", None),
         vision_extract_model=getattr(args, "vision_extract_model", None),
+        extraction_strategy=getattr(args, "extraction_strategy", None),
         text_reason_model=getattr(args, "text_reason_model", None),
         pdf_render_dpi=getattr(args, "pdf_render_dpi", None),
         pdf_triage_page_threshold=getattr(args, "pdf_triage_page_threshold", None),

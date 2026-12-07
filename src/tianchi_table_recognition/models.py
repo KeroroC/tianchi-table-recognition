@@ -32,9 +32,15 @@ class ModelRole(StrEnum):
     """Logical inference capabilities mapped to compliant Qwen models."""
 
     VISION_EXTRACT = "vision_extract"
+    OCR = "ocr"
     VISION_VERIFY = "vision_verify"
     VISION_TRIAGE = "vision_triage"
     TEXT_REASON = "text_reason"
+
+
+class ExtractionStrategy(StrEnum):
+    VLM = "vlm"
+    OCR_VLM = "ocr_vlm"
 
 
 class TriageMode(StrEnum):

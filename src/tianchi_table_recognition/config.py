@@ -10,7 +10,12 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from tianchi_table_recognition.models import ModelRole, VerificationMode, VoteFallback
+from tianchi_table_recognition.models import (
+    ExtractionStrategy,
+    ModelRole,
+    VerificationMode,
+    VoteFallback,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_CONFIG_PATH = _REPO_ROOT / "config" / "default.toml"
@@ -37,6 +42,7 @@ class CLIOverrides(BaseModel):
     work_dir: Path | None = None
     bailian_base_url: str | None = None
     vision_extract_model: str | None = None
+    extraction_strategy: ExtractionStrategy | None = None
     text_reason_model: str | None = None
     pdf_render_dpi: int | None = None
     pdf_triage_page_threshold: int | None = None
@@ -76,6 +82,7 @@ class AppConfig(BaseModel):
     model_roles: dict[ModelRole, str]
     pricing_cny_per_1k_tokens: dict[str, PricingRate]
     api_key: str | None = None
+    extraction_strategy: ExtractionStrategy = ExtractionStrategy.VLM
     pdf_render_dpi: int = Field(default=300, ge=72)
     pdf_triage_page_threshold: int = Field(default=8, ge=1)
     pdf_triage_thumbnail_dpi: int = Field(default=72, ge=36)
@@ -154,6 +161,7 @@ def _apply_env(
     env_map: Mapping[str, str],
 ) -> None:
     str_keys = {
+        "TTR_EXTRACTION_STRATEGY": "extraction_strategy",
         "TTR_VOTE_FALLBACK": "vote_fallback",
         "TTR_VERIFICATION_MODE": "verification_mode",
         "TTR_BAILIAN_BASE_URL": "bailian_base_url",
@@ -169,6 +177,7 @@ def _apply_env(
             values[target_key] = raw
 
     role_env_keys = {
+        ModelRole.OCR: "TTR_MODEL_OCR",
         ModelRole.VISION_EXTRACT: "TTR_MODEL_VISION_EXTRACT",
         ModelRole.VISION_VERIFY: "TTR_MODEL_VISION_VERIFY",
         ModelRole.VISION_TRIAGE: "TTR_MODEL_VISION_TRIAGE",
@@ -224,6 +233,7 @@ def _apply_cli(
     cli: CLIOverrides,
 ) -> None:
     cli_map: list[tuple[str, Any]] = [
+        ("extraction_strategy", cli.extraction_strategy),
         ("vote_fallback", cli.vote_fallback),
         ("verification_mode", cli.verification_mode),
         ("bailian_base_url", cli.bailian_base_url),
@@ -275,6 +285,7 @@ def load_config(
     raw = _load_toml(config_path or _DEFAULT_CONFIG_PATH)
 
     values: dict[str, Any] = {
+        "extraction_strategy": raw.get("extraction_strategy", ExtractionStrategy.VLM),
         "vote_fallback": raw.get("vote_fallback", "primary"),
         "verification_mode": raw.get("verification_mode", "off"),
         "bailian_base_url": raw["bailian_base_url"],
@@ -309,7 +320,8 @@ def load_config(
         ),
     }
 
-    raw_roles = raw.get("model_roles", {})
+    # Older configurations predate the optional OCR role.
+    raw_roles = {ModelRole.OCR.value: "qwen-vl-ocr", **raw.get("model_roles", {})}
     model_roles: dict[ModelRole, str] = {
         role: str(raw_roles[role.value]) for role in ModelRole
     }
@@ -327,6 +339,7 @@ def load_config(
 
     dataset_dir_raw = values["dataset_dir"]
     return AppConfig(
+        extraction_strategy=ExtractionStrategy(values["extraction_strategy"]),
         vote_fallback=VoteFallback(values["vote_fallback"]),
         verification_mode=VerificationMode(values["verification_mode"]),
         bailian_base_url=str(values["bailian_base_url"]),

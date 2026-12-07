@@ -11,6 +11,8 @@ max_concurrency = 4
 max_retries = 3
 retry_base_delay_seconds = 0.5
 retry_max_delay_seconds = 16.0
+# "ocr_vlm" pairs DashScope text localization with Qwen-VL cell geometry.
+extraction_strategy = "vlm"
 enable_image_enhancement = false
 enable_table_region_crop = false
 low_res_min_edge = 900
@@ -33,12 +35,15 @@ verification_mode = "off"
 vote_fallback = "primary"
 
 [model_roles]
+ocr = "qwen-vl-ocr"
 vision_extract = "qwen-vl-max"
 vision_verify = "qwen-vl-max"
 vision_triage = "qwen-vl-plus"
 text_reason = "qwen-max"
 
 [pricing_cny_per_1k_tokens]
+# Mainland China online inference. Override for other deployments or model versions.
+qwen-vl-ocr = { input = 0.0003, output = 0.0005 }
 qwen-vl-max = { input = 0.003, output = 0.009 }
 qwen-vl-plus = { input = 0.0015, output = 0.0045 }
 qwen-max = { input = 0.0024, output = 0.0096 }

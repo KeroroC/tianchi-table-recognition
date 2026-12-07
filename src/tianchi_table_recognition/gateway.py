@@ -186,6 +186,10 @@ class BailianOpenAITransport:
     def __init__(self, base_url: str, api_key: str | None) -> None:
         validate_bailian_url(base_url)
         self._base_url = base_url
+        self._ocr_url = urlparse(base_url)._replace(
+            path="/api/v1/services/aigc/multimodal-generation/generation",
+            params="", query="", fragment="",
+        ).geturl()
         self._api_key = api_key
         self._client: OpenAI | None = None
         self._client_lock = threading.Lock()
@@ -197,12 +201,15 @@ class BailianOpenAITransport:
                     raise ComplianceError(
                         "DASHSCOPE_API_KEY is required to invoke Alibaba Cloud Bailian."
                     )
-                self._client = OpenAI(api_key=self._api_key, base_url=self._base_url)
+                # Every retry must consume a gateway call slot and appear in the ledger.
+                self._client = OpenAI(api_key=self._api_key, base_url=self._base_url, max_retries=0)
             return self._client
 
     def send(self, request: TransportRequest) -> TransportResponse:
-        """Send a chat completion request to Bailian's OpenAI-compatible endpoint."""
+        """Dispatch the OCR role to DashScope and other roles to compatible chat."""
         client = self._get_client()
+        if request.model_role == ModelRole.OCR:
+            return self._recognize_text(client, request)
         if request.images:
             user_content: str | list[dict[str, Any]] = [
                 {
@@ -241,6 +248,35 @@ class BailianOpenAITransport:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
+        )
+
+    def _recognize_text(self, client: OpenAI, request: TransportRequest) -> TransportResponse:
+        image, = request.images
+        content = [{"image": f"data:{image.mime_type};base64,{image.data_base64}",
+                    "enable_rotate": False}]
+        response = client.post(
+            self._ocr_url,
+            cast_to=dict[str, Any],
+            body={
+                "model": request.model_id,
+                "input": {"messages": [{"role": "user", "content": content}]},
+                "parameters": {"ocr_options": {"task": "advanced_recognition"},
+                               "max_tokens": request.max_tokens},
+            },
+        )
+        choice = response["output"]["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise ValueError("DashScope OCR result exceeded its output token limit")
+        parts = choice["message"]["content"]
+        result = next((part["ocr_result"] for part in parts if "ocr_result" in part), None)
+        if result is None:
+            raise ValueError("DashScope advanced_recognition response is missing ocr_result")
+        usage = response["usage"]
+        return TransportResponse(
+            content=json.dumps(result, ensure_ascii=False),
+            prompt_tokens=usage["input_tokens"],
+            completion_tokens=usage["output_tokens"],
+            total_tokens=usage["total_tokens"],
         )
 
 
@@ -322,6 +358,11 @@ class ModelGateway:
         self._cost_cny_used = round(initial_cost_cny_used, 8)
         self._budget_exceeded: BudgetExceededError | None = None
         self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def config(self) -> AppConfig:
+        """Resolved configuration for the active run."""
+        return self._config
 
     @property
     def run_id(self) -> str:

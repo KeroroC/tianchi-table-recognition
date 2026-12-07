@@ -22,6 +22,7 @@ from tianchi_table_recognition.image_quality import (
 from tianchi_table_recognition.io_utils import atomic_write_text
 from tianchi_table_recognition.layout import LayoutAnalysisConfig, detect_table_regions
 from tianchi_table_recognition.models import (
+    ExtractionStrategy,
     ModelRole,
     PageArtifact,
     PageCoordinateTransform,
@@ -33,6 +34,7 @@ from tianchi_table_recognition.models import (
     TableRegion,
     TriageMode,
 )
+from tianchi_table_recognition.ocr import OcrResult, align_ocr_text
 from tianchi_table_recognition.preprocessing import (
     PDF_MEDIA_TYPE,
     SUPPORTED_IMAGE_MEDIA_TYPES,
@@ -287,6 +289,56 @@ class VisionPageExtractor:
         )
 
 
+class OcrVlmPageExtractor(VisionPageExtractor):
+    """Extract cell geometry with Qwen-VL and fill it with localized OCR text."""
+
+    STAGE_NAME = "stage1_ocr_vlm"
+
+    def __init__(self, gateway: ModelGateway) -> None:
+        super().__init__(
+            gateway,
+            system_prompt="You extract table geometry. Return strict JSON only.",
+            prompt_template=(
+                "Return page_context_text (text outside cells) and tables. Each table has "
+                "table_id, title, row_count, col_count, header_row_count and cells. Each cell "
+                "has zero-based row and col, rowspan, colspan and bbox [left, top, right, "
+                "bottom] in pixels of the supplied image, origin top-left. Return one box "
+                "covering the entire merged cell at its anchor. Omit cell text. Only set "
+                "uncertain if the geometry is uncertain."
+            ),
+        )
+        ocr_model = gateway.model_for_role(ModelRole.OCR)
+        material = f"{self._prompt_hash}|advanced_recognition|{ocr_model}"
+        self._prompt_hash = hashlib.sha256(material.encode()).hexdigest()[:16]
+
+    def extract_page(
+        self,
+        *,
+        document_key: str,
+        document_hash: str,
+        image: EncodedImage,
+        page_index: int = 0,
+        render_dpi: int | None = None,
+    ) -> PageArtifact:
+        artifact = super().extract_page(
+            document_key=document_key, document_hash=document_hash, image=image,
+            page_index=page_index, render_dpi=render_dpi,
+        )
+        if not artifact.tables:
+            return artifact
+        response = self._gateway.invoke(
+            model_role=ModelRole.OCR, images=[image], stage=self.stage,
+            system_prompt="", user_prompt="", document_key=document_key,
+        )
+        try:
+            ocr = OcrResult.model_validate_json(response.content)
+        except ValueError as exc:
+            raise Stage1ExtractionError(
+                f"Invalid OCR result for {document_key} p{page_index}"
+            ) from exc
+        return artifact.model_copy(update={"tables": align_ocr_text(artifact.tables, ocr)})
+
+
 class DocumentExtractionResult(BaseModel):
     """Page-atomic Stage 1 extraction outputs for a single Source Document."""
 
@@ -507,7 +559,13 @@ def extract_document(
 ) -> DocumentExtractionResult:
     """Extract and atomically cache page-level PageArtifacts for image or PDF Source Documents."""
     active_store = page_store or OriginalPageStore(cache.cache_dir)
-    active_extractor = extractor or VisionPageExtractor(gateway=gateway)
+    active_extractor = extractor
+    if active_extractor is None:
+        active_extractor = (
+            OcrVlmPageExtractor(gateway)
+            if gateway.config.extraction_strategy == ExtractionStrategy.OCR_VLM
+            else VisionPageExtractor(gateway)
+        )
     model_id = gateway.model_for_role(ModelRole.VISION_EXTRACT)
 
     if doc_ref.media_type in SUPPORTED_IMAGE_MEDIA_TYPES:
