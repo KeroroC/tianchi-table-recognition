@@ -17,8 +17,8 @@ from tianchi_table_recognition.models import (
     VoteFallback,
 )
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_DEFAULT_CONFIG_PATH = _REPO_ROOT / "config" / "default.toml"
+_PACKAGED_DEFAULTS = Path(__file__).with_name("default.toml")
+_SOURCE_DEFAULTS = Path(__file__).resolve().parents[2] / "config" / "default.toml"
 
 
 class PricingRate(BaseModel):
@@ -282,7 +282,8 @@ def load_config(
     cli_overrides: CLIOverrides | None = None,
 ) -> AppConfig:
     """Load configuration merging repo defaults -> environment variables -> CLI overrides."""
-    raw = _load_toml(config_path or _DEFAULT_CONFIG_PATH)
+    default_path = _PACKAGED_DEFAULTS if _PACKAGED_DEFAULTS.is_file() else _SOURCE_DEFAULTS
+    raw = _load_toml(config_path or default_path)
 
     values: dict[str, Any] = {
         "extraction_strategy": raw.get("extraction_strategy", ExtractionStrategy.VLM),

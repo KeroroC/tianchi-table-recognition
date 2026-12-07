@@ -17,6 +17,7 @@ ttr = "tianchi_table_recognition.cli:main"
 
 [dependency-groups]
 dev = [
+    "hatchling",
     "mypy>=1.14.0",
     "pytest>=8.3.0",
     "ruff>=0.9.0",
@@ -29,6 +30,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tianchi_table_recognition"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"config/default.toml" = "tianchi_table_recognition/default.toml"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
