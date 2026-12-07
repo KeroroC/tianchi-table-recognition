@@ -8,6 +8,19 @@ from collections.abc import Callable
 from pathlib import Path
 
 
+def append_json_line(path: Path, record: str) -> None:
+    """Durably append a JSON record, separating it from any truncated crash tail."""
+    line = record.encode("utf-8") + b"\n"
+    with path.open("a+b") as fh:
+        if fh.tell():
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                line = b"\n" + line
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def atomic_write_file(
     target: Path,
     writer: Callable[[Path], None],

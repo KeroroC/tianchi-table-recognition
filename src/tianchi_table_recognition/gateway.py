@@ -25,7 +25,9 @@ from openai import (
 from pydantic import BaseModel, ConfigDict
 
 from tianchi_table_recognition.config import AppConfig
+from tianchi_table_recognition.io_utils import append_json_line, atomic_write_text
 from tianchi_table_recognition.models import ExtractionStrategy, ModelRole
+from tianchi_table_recognition.run_store import call_counter_path
 
 ALLOWED_BAILIAN_HOSTS: frozenset[str] = frozenset(
     {
@@ -493,8 +495,12 @@ class ModelGateway:
                 request = self._fit_optional_request(
                     request, self._max_cost_cny - self._cost_cny_used
                 )
+            # Reserve before dispatch so a killed transport cannot free a budget slot.
+            next_call = self._calls_used + 1
+            atomic_write_text(call_counter_path(self._ledger_path), str(next_call))
+            self._calls_used = next_call
+            if optional and self._max_cost_cny is not None:
                 self._optional_inflight = True
-            self._calls_used += 1
             self._inflight += 1
         try:
             yield request
@@ -562,13 +568,13 @@ class ModelGateway:
         started = time.perf_counter()
         try:
             response = self._transport.send(request)
-        except Exception as exc:
+        except (KeyboardInterrupt, Exception) as exc:
             self._append_ledger_entry(
                 request=request,
                 response=None,
                 latency_ms=round((time.perf_counter() - started) * 1000, 2),
                 status="error",
-                error=str(exc),
+                error=str(exc) or type(exc).__name__,
                 attempt=attempt,
             )
             raise
@@ -633,5 +639,4 @@ class ModelGateway:
             "attempt": attempt,
         }
         with self._state_lock:
-            with self._ledger_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            append_json_line(self._ledger_path, json.dumps(record, ensure_ascii=False))

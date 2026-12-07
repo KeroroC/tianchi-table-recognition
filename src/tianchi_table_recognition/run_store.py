@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from tianchi_table_recognition.io_utils import atomic_write_text
+from tianchi_table_recognition.io_utils import append_json_line, atomic_write_text
 from tianchi_table_recognition.models import QuestionResult
 
 RESULTS_ADAPTER = TypeAdapter(dict[str, QuestionResult])
@@ -26,6 +27,60 @@ _CHECKPOINT_ADAPTER = TypeAdapter(QuestionResult | _InvalidatedCheckpoints)
 
 class RunResumeError(ValueError):
     """Raised when --resume is invoked without a valid existing Run."""
+
+
+@dataclass(frozen=True)
+class RunUsage:
+    """Known cumulative usage, including historical usage without audit entries."""
+
+    calls_used: int = 0
+    cost_cny_used: float = 0.0
+    unlogged_calls: int = 0
+    unlogged_cost_cny: float = 0.0
+
+    @classmethod
+    def from_ledger(
+        cls, meta: Mapping[str, Any], entries: Sequence[Mapping[str, Any]], reserved_calls: int
+    ) -> RunUsage:
+        logged_calls = len(entries)
+        logged_cost = 0.0
+        later_calls = 0
+        later_cost = 0.0
+        snapshot = _ledger_time(meta.get("updated_at"))
+        for entry in entries:
+            entry_cost = float(entry.get("estimated_cost_cny") or 0)
+            logged_cost += entry_cost
+            when = _ledger_time(entry.get("timestamp"))
+            if snapshot is not None and when is not None and when > snapshot:
+                later_calls += 1
+                later_cost += entry_cost
+        baseline = meta.get("usage_before_ledger") or {}
+        # A partial ledger can contain calls made after a legacy metadata snapshot.
+        # Only these later entries are additional to the snapshot's known totals.
+        calls = max(
+            reserved_calls,
+            int(meta.get("calls_used") or 0) + later_calls,
+            logged_calls + int(baseline.get("calls_used") or 0),
+        )
+        cost = max(
+            float(meta.get("cost_cny_used") or 0) + later_cost,
+            logged_cost + float(baseline.get("cost_cny_used") or 0),
+        )
+        return cls(calls, round(cost, 8), calls - logged_calls, round(cost - logged_cost, 8))
+
+
+def _ledger_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return timestamp if timestamp.tzinfo is not None else None
+
+
+def call_counter_path(ledger_path: Path) -> Path:
+    return ledger_path.with_suffix(".calls")
 
 
 def is_question_completed(result: QuestionResult | None) -> bool:
@@ -110,6 +165,7 @@ class RunStore:
             self.checkpoints_path.unlink(missing_ok=True)
             self.results_path.unlink(missing_ok=True)
             self.ledger_path.unlink(missing_ok=True)
+            call_counter_path(self.ledger_path).unlink(missing_ok=True)
             self.health_report_json_path.unlink(missing_ok=True)
             self.health_report_md_path.unlink(missing_ok=True)
 
@@ -117,13 +173,13 @@ class RunStore:
         if not self.ledger_path.is_file():
             return []
         entries: list[dict[str, Any]] = []
-        for raw_line in self.ledger_path.read_text(encoding="utf-8").splitlines():
+        for raw_line in self.ledger_path.read_bytes().splitlines():
             stripped = raw_line.strip()
             if not stripped:
                 continue
             try:
                 entry = json.loads(stripped)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
             if isinstance(entry, dict):
                 entries.append(entry)
@@ -135,35 +191,19 @@ class RunStore:
             return self._read_ledger_entries_unlocked()
 
     def load_prior_usage(self, meta: Mapping[str, Any] | None = None) -> tuple[int, float]:
-        """Recover cumulative calls_used and cost_cny_used from ledger or run_meta."""
-        with self._lock:
-            if self.ledger_path.is_file():
-                entries = self._read_ledger_entries_unlocked()
-                baseline = (meta or {}).get("usage_before_ledger") or {}
-                calls = int(baseline.get("calls_used", 0)) + len(entries)
-                cost_cny = float(baseline.get("cost_cny_used", 0.0)) + sum(
-                    float(entry.get("estimated_cost_cny") or 0.0) for entry in entries
-                )
-                return calls, round(cost_cny, 8)
-            if meta is not None:
-                return int(meta.get("calls_used") or 0), round(
-                    float(meta.get("cost_cny_used") or 0.0), 8
-                )
-            return 0, 0.0
+        """Recover cumulative calls and estimated cost from the available Run records."""
+        usage = self.load_usage(meta or {}, self.load_ledger_entries())
+        return usage.calls_used, usage.cost_cny_used
+
+    def load_usage(self, meta: Mapping[str, Any], entries: Sequence[Mapping[str, Any]]) -> RunUsage:
+        counter = call_counter_path(self.ledger_path)
+        reserved_calls = int(counter.read_text()) if counter.is_file() else 0
+        return RunUsage.from_ledger(meta, entries, reserved_calls)
 
     def _append_checkpoint(self, record: QuestionResult | _InvalidatedCheckpoints) -> None:
-        line = record.model_dump_json().encode() + b"\n"
         with self._lock:
             self._run_dir.mkdir(parents=True, exist_ok=True)
-            with self.checkpoints_path.open("a+b") as fh:
-                if fh.tell():
-                    fh.seek(-1, os.SEEK_END)
-                    if fh.read(1) != b"\n":
-                        # Separate a truncated crash tail from the next valid record.
-                        line = b"\n" + line
-                fh.write(line)
-                fh.flush()
-                os.fsync(fh.fileno())
+            append_json_line(self.checkpoints_path, record.model_dump_json())
 
     def record_result(self, result: QuestionResult) -> None:
         """Append and fsync a single QuestionResult checkpoint line."""
