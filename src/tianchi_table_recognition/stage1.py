@@ -12,7 +12,7 @@ from typing import Any, Protocol
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
-from tianchi_table_recognition.gateway import EncodedImage, ModelGateway
+from tianchi_table_recognition.gateway import OCR_TASK, EncodedImage, ModelGateway
 from tianchi_table_recognition.image_quality import (
     ImageEnhancementConfig,
     ProcessedPageImage,
@@ -302,13 +302,14 @@ class OcrVlmPageExtractor(VisionPageExtractor):
                 "Return page_context_text (text outside cells) and tables. Each table has "
                 "table_id, title, row_count, col_count, header_row_count and cells. Each cell "
                 "has zero-based row and col, rowspan, colspan and bbox [left, top, right, "
-                "bottom] in pixels of the supplied image, origin top-left. Return one box "
+                "bottom] in thousandths of the supplied image, origin top-left. Normalize x "
+                "as 1000*x/image_width and y as 1000*y/image_height. Return one box "
                 "covering the entire merged cell at its anchor. Omit cell text. Only set "
                 "uncertain if the geometry is uncertain."
             ),
         )
         ocr_model = gateway.model_for_role(ModelRole.OCR)
-        material = f"{self._prompt_hash}|advanced_recognition|{ocr_model}"
+        material = f"{self._prompt_hash}|{OCR_TASK}|{ocr_model}"
         self._prompt_hash = hashlib.sha256(material.encode()).hexdigest()[:16]
 
     def extract_page(
@@ -321,14 +322,21 @@ class OcrVlmPageExtractor(VisionPageExtractor):
         render_dpi: int | None = None,
     ) -> PageArtifact:
         artifact = super().extract_page(
-            document_key=document_key, document_hash=document_hash, image=image,
-            page_index=page_index, render_dpi=render_dpi,
+            document_key=document_key,
+            document_hash=document_hash,
+            image=image,
+            page_index=page_index,
+            render_dpi=render_dpi,
         )
         if not artifact.tables:
             return artifact
         response = self._gateway.invoke(
-            model_role=ModelRole.OCR, images=[image], stage=self.stage,
-            system_prompt="", user_prompt="", document_key=document_key,
+            model_role=ModelRole.OCR,
+            images=[image],
+            stage=self.stage,
+            system_prompt="",
+            user_prompt="",
+            document_key=document_key,
         )
         try:
             ocr = OcrResult.model_validate_json(response.content)
@@ -336,7 +344,26 @@ class OcrVlmPageExtractor(VisionPageExtractor):
             raise Stage1ExtractionError(
                 f"Invalid OCR result for {document_key} p{page_index}"
             ) from exc
-        return artifact.model_copy(update={"tables": align_ocr_text(artifact.tables, ocr)})
+        pixel_tables = [self._in_image_pixels(table, image) for table in artifact.tables]
+        return artifact.model_copy(update={"tables": align_ocr_text(pixel_tables, ocr)})
+
+    @staticmethod
+    def _in_image_pixels(table: TableGrid, image: EncodedImage) -> TableGrid:
+        cells = []
+        for cell in table.cells:
+            bbox = cell.bbox
+            pixels = None
+            if bbox is not None and len(bbox) == 4:
+                left, top, right, bottom = bbox
+                if 0 <= left < right <= 1000 and 0 <= top < bottom <= 1000:
+                    pixels = [
+                        left * image.width / 1000,
+                        top * image.height / 1000,
+                        right * image.width / 1000,
+                        bottom * image.height / 1000,
+                    ]
+            cells.append(cell.model_copy(update={"bbox": pixels}))
+        return table.model_copy(update={"cells": cells})
 
 
 class DocumentExtractionResult(BaseModel):
@@ -563,7 +590,7 @@ def extract_document(
     if active_extractor is None:
         active_extractor = (
             OcrVlmPageExtractor(gateway)
-            if gateway.config.extraction_strategy == ExtractionStrategy.OCR_VLM
+            if gateway.extraction_strategy == ExtractionStrategy.OCR_VLM
             else VisionPageExtractor(gateway)
         )
     model_id = gateway.model_for_role(ModelRole.VISION_EXTRACT)

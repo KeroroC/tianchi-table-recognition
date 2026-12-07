@@ -17,6 +17,7 @@ from openai import (
     APIConnectionError,
     APIStatusError,
     APITimeoutError,
+    DefaultHttpxClient,
     InternalServerError,
     OpenAI,
     RateLimitError,
@@ -24,7 +25,7 @@ from openai import (
 from pydantic import BaseModel, ConfigDict
 
 from tianchi_table_recognition.config import AppConfig
-from tianchi_table_recognition.models import ModelRole
+from tianchi_table_recognition.models import ExtractionStrategy, ModelRole
 
 ALLOWED_BAILIAN_HOSTS: frozenset[str] = frozenset(
     {
@@ -35,6 +36,7 @@ ALLOWED_BAILIAN_HOSTS: frozenset[str] = frozenset(
 )
 
 _QWEN_MODEL_PATTERN = re.compile(r"^qwen[a-z0-9._-]*$", re.IGNORECASE)
+OCR_TASK = "advanced_recognition"
 
 
 BudgetReason = Literal["max_calls", "max_cost_cny"]
@@ -142,6 +144,7 @@ class TransportResponse(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    error: str | None = None  # A completed request can be billable even when unusable.
 
 
 class ModelTransport(Protocol):
@@ -186,10 +189,16 @@ class BailianOpenAITransport:
     def __init__(self, base_url: str, api_key: str | None) -> None:
         validate_bailian_url(base_url)
         self._base_url = base_url
-        self._ocr_url = urlparse(base_url)._replace(
-            path="/api/v1/services/aigc/multimodal-generation/generation",
-            params="", query="", fragment="",
-        ).geturl()
+        self._ocr_url = (
+            urlparse(base_url)
+            ._replace(
+                path="/api/v1/services/aigc/multimodal-generation/generation",
+                params="",
+                query="",
+                fragment="",
+            )
+            .geturl()
+        )
         self._api_key = api_key
         self._client: OpenAI | None = None
         self._client_lock = threading.Lock()
@@ -202,7 +211,12 @@ class BailianOpenAITransport:
                         "DASHSCOPE_API_KEY is required to invoke Alibaba Cloud Bailian."
                     )
                 # Every retry must consume a gateway call slot and appear in the ledger.
-                self._client = OpenAI(api_key=self._api_key, base_url=self._base_url, max_retries=0)
+                self._client = OpenAI(
+                    api_key=self._api_key,
+                    base_url=self._base_url,
+                    max_retries=0,
+                    http_client=DefaultHttpxClient(follow_redirects=False),
+                )
             return self._client
 
     def send(self, request: TransportRequest) -> TransportResponse:
@@ -235,9 +249,7 @@ class BailianOpenAITransport:
         content = message.content or ""
         usage = completion.usage
         prompt_tokens = int(usage.prompt_tokens) if usage and usage.prompt_tokens else 0
-        completion_tokens = (
-            int(usage.completion_tokens) if usage and usage.completion_tokens else 0
-        )
+        completion_tokens = int(usage.completion_tokens) if usage and usage.completion_tokens else 0
         total_tokens = (
             int(usage.total_tokens)
             if usage and usage.total_tokens
@@ -251,32 +263,48 @@ class BailianOpenAITransport:
         )
 
     def _recognize_text(self, client: OpenAI, request: TransportRequest) -> TransportResponse:
-        image, = request.images
-        content = [{"image": f"data:{image.mime_type};base64,{image.data_base64}",
-                    "enable_rotate": False}]
+        (image,) = request.images
+        content = [
+            {
+                "image": f"data:{image.mime_type};base64,{image.data_base64}",
+                "enable_rotate": False,
+            }
+        ]
         response = client.post(
             self._ocr_url,
             cast_to=dict[str, Any],
             body={
                 "model": request.model_id,
                 "input": {"messages": [{"role": "user", "content": content}]},
-                "parameters": {"ocr_options": {"task": "advanced_recognition"},
-                               "max_tokens": request.max_tokens},
+                "parameters": {
+                    "ocr_options": {"task": OCR_TASK},
+                    "max_tokens": request.max_tokens,
+                },
             },
         )
-        choice = response["output"]["choices"][0]
-        if choice.get("finish_reason") == "length":
-            raise ValueError("DashScope OCR result exceeded its output token limit")
-        parts = choice["message"]["content"]
-        result = next((part["ocr_result"] for part in parts if "ocr_result" in part), None)
-        if result is None:
-            raise ValueError("DashScope advanced_recognition response is missing ocr_result")
-        usage = response["usage"]
+        error = None
+        result = None
+        try:
+            choice = response["output"]["choices"][0]
+            for part in choice["message"]["content"]:
+                if isinstance(part, dict) and "ocr_result" in part:
+                    result = part["ocr_result"]
+                    break
+            if choice.get("finish_reason") == "length":
+                error = "DashScope OCR result exceeded its output token limit"
+        except (KeyError, IndexError, TypeError):
+            error = "Invalid DashScope OCR response"
+        if error is None and result is None:
+            error = "DashScope response is missing ocr_result"
+        usage = response.get("usage", {})
+        prompt_tokens = usage.get("input_tokens", 0)
+        completion_tokens = usage.get("output_tokens", 0)
         return TransportResponse(
             content=json.dumps(result, ensure_ascii=False),
-            prompt_tokens=usage["input_tokens"],
-            completion_tokens=usage["output_tokens"],
-            total_tokens=usage["total_tokens"],
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=usage.get("total_tokens", prompt_tokens + completion_tokens),
+            error=error,
         )
 
 
@@ -360,9 +388,9 @@ class ModelGateway:
         self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
 
     @property
-    def config(self) -> AppConfig:
-        """Resolved configuration for the active run."""
-        return self._config
+    def extraction_strategy(self) -> ExtractionStrategy:
+        """Configured Stage 1 strategy for callers of extract_document."""
+        return self._config.extraction_strategy
 
     @property
     def run_id(self) -> str:
@@ -556,10 +584,12 @@ class ModelGateway:
             request=request,
             response=response,
             latency_ms=elapsed_ms,
-            status="ok",
-            error=None,
+            status="error" if response.error else "ok",
+            error=response.error,
             attempt=attempt,
         )
+        if response.error:
+            raise ValueError(response.error)
         return response
 
     def _estimate_cost_cny(

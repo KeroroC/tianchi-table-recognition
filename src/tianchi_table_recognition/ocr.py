@@ -71,7 +71,7 @@ def _reading_order(blocks: list[_TextBlock]) -> str:
 
 
 def align_ocr_text(tables: Sequence[TableGrid], ocr: OcrResult) -> list[TableGrid]:
-    """Assign each block to a single cell covering the majority of its area."""
+    """Assign pixel-space OCR lines to cells, retaining ambiguity for local rereads."""
     boxes = {
         (t, c): cell.bbox
         for t, table in enumerate(tables)
@@ -79,31 +79,39 @@ def align_ocr_text(tables: Sequence[TableGrid], ocr: OcrResult) -> list[TableGri
         if cell.bbox is not None and len(cell.bbox) == 4
     }
     by_cell: defaultdict[tuple[int, int], list[_TextBlock]] = defaultdict(list)
+    ambiguous_cells: set[tuple[int, int]] = set()
     for word in ocr.words_info:
         if not word.text.strip():
             continue
         box = word.bbox()
         left, top, right, bottom = box
-        best_area = (right - left) * (bottom - top) / 2
-        owner = None
+        area = (right - left) * (bottom - top)
+        candidates = {}
         for index, (x1, y1, x2, y2) in boxes.items():
             overlap = max(0.0, min(right, x2) - max(left, x1)) * max(
                 0.0, min(bottom, y2) - max(top, y1)
             )
-            if overlap > best_area:
-                best_area, owner = overlap, index
-            elif overlap == best_area:
-                owner = None
-        if owner is not None:
-            by_cell[owner].append(_TextBlock(word.text, box))
+            # Tolerate minor boundary jitter. When a line substantially covers
+            # two cells, the line-level API cannot locate their individual words.
+            # A narrow value column can occupy only a few percent of a long line.
+            comparable_area = min(right - left, x2 - x1) * min(bottom - top, y2 - y1)
+            if comparable_area > 0 and overlap >= 0.2 * comparable_area:
+                candidates[index] = overlap
+        if len(candidates) > 1:
+            ambiguous_cells.update(candidates)
+        elif candidates:
+            owner, overlap = next(iter(candidates.items()))
+            if overlap > area / 2:
+                by_cell[owner].append(_TextBlock(word.text, box))
+            else:
+                ambiguous_cells.add(owner)
 
     result = []
     for t, table in enumerate(tables):
         cells = []
         for c, cell in enumerate(table.cells):
             text = _reading_order(by_cell[t, c]) or None
-            cells.append(
-                cell.model_copy(update={"text": text, "uncertain": cell.uncertain or text is None})
-            )
+            uncertain = cell.uncertain or text is None or (t, c) in ambiguous_cells
+            cells.append(cell.model_copy(update={"text": text, "uncertain": uncertain}))
         result.append(table.model_copy(update={"cells": cells}))
     return result

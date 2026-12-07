@@ -321,7 +321,8 @@ def load_config(
     }
 
     # Older configurations predate the optional OCR role.
-    raw_roles = {ModelRole.OCR.value: "qwen-vl-ocr", **raw.get("model_roles", {})}
+    raw_roles = dict(raw.get("model_roles", {}))
+    raw_roles.setdefault(ModelRole.OCR.value, "qwen-vl-ocr")
     model_roles: dict[ModelRole, str] = {
         role: str(raw_roles[role.value]) for role in ModelRole
     }

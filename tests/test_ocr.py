@@ -53,3 +53,48 @@ def test_adjacent_fragments_keep_digits_and_punctuation_without_an_inserted_spac
         }
     )
     assert align_ocr_text([grid], ocr)[0].cells[0].text == "1,007.50"
+
+
+def test_cross_column_line_leaves_both_cells_uncertain_even_with_other_clear_text() -> None:
+    grid = TableGrid(
+        table_id="t",
+        row_count=1,
+        col_count=2,
+        cells=[
+            TableCell(row=0, col=0, bbox=[0, 0, 60, 20]),
+            TableCell(row=0, col=1, bbox=[60, 0, 100, 20]),
+        ],
+    )
+    ocr = OcrResult.model_validate(
+        {
+            "words_info": [
+                {"text": "Revenue 123", "rotate_rect": [50, 5, 90, 8, 0]},
+                {"text": "USD", "rotate_rect": [20, 15, 30, 8, 0]},
+            ]
+        }
+    )
+    cells = align_ocr_text([grid], ocr)[0].cells
+    assert [(c.text, c.uncertain) for c in cells] == [("USD", True), (None, True)]
+
+
+def test_short_value_column_is_not_absorbed_into_a_wider_label() -> None:
+    grid = TableGrid(
+        table_id="t",
+        row_count=1,
+        col_count=2,
+        cells=[
+            TableCell(row=0, col=0, bbox=[0, 0, 90, 10]),
+            TableCell(row=0, col=1, bbox=[90, 0, 100, 10]),
+        ],
+    )
+    ocr = OcrResult.model_validate(
+        {
+            "words_info": [
+                {"text": "Total 9", "rotate_rect": [50, 5, 98, 6, 0]},
+            ]
+        }
+    )
+    assert [(c.text, c.uncertain) for c in align_ocr_text([grid], ocr)[0].cells] == [
+        (None, True),
+        (None, True),
+    ]

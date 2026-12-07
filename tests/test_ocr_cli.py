@@ -38,7 +38,7 @@ def test_switch_strategies_compare_and_replay_cropped_page(tmp_path: Path) -> No
         ],
     )
     work = tmp_path / "work"
-    bbox = [12, 16, 120, 60]
+    bbox = [10, 20, 200, 250]
 
     def handler(req: TransportRequest) -> TransportResponse:
         if req.model_role == ModelRole.VISION_EXTRACT:
@@ -97,7 +97,14 @@ def test_switch_strategies_compare_and_replay_cropped_page(tmp_path: Path) -> No
     cell = localized["tables"][0]["cells"][0]
     x, y, *_ = localized["tables"][0]["region_bbox"]
     assert x > 0 and y > 0
-    assert cell["bbox"] == [x + 12, y + 16, x + 120, y + 60]
+    assert cell["bbox"] == pytest.approx(
+        [
+            x + 0.01 * ocr_image.width,
+            y + 0.02 * ocr_image.height,
+            x + 0.2 * ocr_image.width,
+            y + 0.25 * ocr_image.height,
+        ]
+    )
     assert cell["colspan"] == 2
 
     comparison = tmp_path / "diff.json"

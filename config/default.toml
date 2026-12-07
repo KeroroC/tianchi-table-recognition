@@ -35,7 +35,7 @@ verification_mode = "off"
 vote_fallback = "primary"
 
 [model_roles]
-ocr = "qwen-vl-ocr"
+# Optional OCR model override, e.g. ocr = "qwen-vl-ocr-2025-11-20".
 vision_extract = "qwen-vl-max"
 vision_verify = "qwen-vl-max"
 vision_triage = "qwen-vl-plus"

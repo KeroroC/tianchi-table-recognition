@@ -23,6 +23,33 @@ from tianchi_table_recognition.gateway import (
 from tianchi_table_recognition.models import ModelRole
 
 
+def test_unusable_ocr_completion_still_charges_the_reported_tokens(tmp_path: Path) -> None:
+    config = load_config(env={"TTR_MAX_COST_CNY": "0.0007"})
+    response = TransportResponse(
+        content="",
+        prompt_tokens=1000,
+        completion_tokens=1000,
+        total_tokens=2000,
+        error="truncated OCR result",
+    )
+    gateway = ModelGateway(
+        config,
+        FakeModelTransport(handler=lambda _: response),
+        "truncated",
+        tmp_path / "ledger.jsonl",
+    )
+    with pytest.raises(ValueError, match="truncated"):
+        gateway.invoke(model_role=ModelRole.OCR, system_prompt="", user_prompt="", stage="stage1")
+    entry = json.loads(gateway.ledger_path.read_text())
+    assert (entry["status"], entry["total_tokens"], entry["estimated_cost_cny"]) == (
+        "error",
+        2000,
+        0.0008,
+    )
+    with pytest.raises(BudgetExceededError, match="max_cost_cny"):
+        gateway.check_budget()
+
+
 @pytest.mark.parametrize(
     "bad_url",
     [
