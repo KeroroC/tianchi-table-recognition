@@ -6,7 +6,8 @@ import hashlib
 import logging
 import mimetypes
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Generator, Sequence
+from contextlib import closing
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -67,6 +68,7 @@ class LoadedDataset(BaseModel):
     documents: dict[str, SourceDocumentRef]
     warnings: list[NormalizationWarning]
     input_fingerprints: dict[str, str]
+    all_question_ids: set[str]
 
 
 def _cell_str(value: object) -> str:
@@ -209,14 +211,10 @@ def _load_question_row(
     return question, doc_ref, warning
 
 
-def load_dataset(
+def _iter_question_rows(
     questions_path: Path,
-    documents_dir: Path,
-    selected_ids: Sequence[str] | None = None,
-    *,
-    checkpoint_ids: Collection[str] = (),
-) -> LoadedDataset:
-    """Load selected Questions and fingerprint their inputs plus any prior checkpoint IDs."""
+) -> Generator[tuple[str, int, Sequence[object], dict[str, int]]]:
+    """Stream validated Question IDs and rows without opening Source Documents."""
     if not questions_path.is_file():
         raise DatasetSchemaError(f"Questions spreadsheet not found: {questions_path}")
 
@@ -239,12 +237,6 @@ def load_dataset(
                 f"Questions workbook missing required columns {missing_cols}; found {headers}"
             )
 
-        selected_set = {str(qid).strip() for qid in selected_ids} if selected_ids else None
-        questions: list[Question] = []
-        documents: dict[str, SourceDocumentRef] = {}
-        path_cache: dict[Path, SourceDocumentRef] = {}
-        warnings: list[NormalizationWarning] = []
-        input_fingerprints: dict[str, str] = {}
         seen_ids: set[str] = set()
 
         for row_num, raw_row in enumerate(rows_iter, start=2):
@@ -257,7 +249,35 @@ def load_dataset(
             if qid in seen_ids:
                 raise DatasetSchemaError(f"Duplicate question id {qid!r} at row {row_num}")
             seen_ids.add(qid)
+            yield qid, row_num, raw_row, col_index
+    finally:
+        wb.close()
 
+
+def load_question_ids(questions_path: Path) -> set[str]:
+    """Read the complete Question ID set for standalone Submission export."""
+    return {qid for qid, _, _, _ in _iter_question_rows(questions_path)}
+
+
+def load_dataset(
+    questions_path: Path,
+    documents_dir: Path,
+    selected_ids: Sequence[str] | None = None,
+    *,
+    checkpoint_ids: Collection[str] = (),
+) -> LoadedDataset:
+    """Load selected Questions and fingerprint their inputs plus any prior checkpoint IDs."""
+    with closing(_iter_question_rows(questions_path)) as rows:
+        selected_set = {str(qid).strip() for qid in selected_ids} if selected_ids else None
+        questions: list[Question] = []
+        documents: dict[str, SourceDocumentRef] = {}
+        path_cache: dict[Path, SourceDocumentRef] = {}
+        warnings: list[NormalizationWarning] = []
+        input_fingerprints: dict[str, str] = {}
+        all_question_ids: set[str] = set()
+
+        for qid, row_num, raw_row, col_index in rows:
+            all_question_ids.add(qid)
             selected = selected_set is None or qid in selected_set
             if not selected and qid not in checkpoint_ids:
                 continue
@@ -291,13 +311,14 @@ def load_dataset(
             documents=documents,
             warnings=warnings,
             input_fingerprints=input_fingerprints,
+            all_question_ids=all_question_ids,
         )
-    finally:
-        wb.close()
 
 
-def load_submission_template(template_path: Path) -> list[str]:
-    """Load ordered Question IDs from the competition Submission template."""
+def load_submission_template(
+    template_path: Path, *, expected_ids: set[str] | None = None
+) -> list[str]:
+    """Load a nonempty, unique, ordered list of IDs and check the full Question set."""
     if not template_path.is_file():
         raise DatasetSchemaError(f"Submission template not found: {template_path}")
 
@@ -318,14 +339,27 @@ def load_submission_template(template_path: Path) -> list[str]:
                 f"Submission template header must start with ('id', 'answer'), got {headers}"
             )
 
-        template_ids: list[str] = []
+        template_ids: dict[str, None] = {}
         for row_num, raw_row in enumerate(rows_iter, start=2):
             if raw_row is None or all(cell is None or _cell_str(cell) == "" for cell in raw_row):
                 continue
             qid = _cell_str(raw_row[0])
             if not qid:
                 raise DatasetSchemaError(f"Empty id in submission template at row {row_num}")
-            template_ids.append(qid)
-        return template_ids
+            if qid in template_ids:
+                raise DatasetSchemaError(
+                    f"Duplicate id {qid!r} in submission template at row {row_num}"
+                )
+            template_ids[qid] = None
+        if not template_ids:
+            raise DatasetSchemaError(f"Submission template is empty (no IDs): {template_path}")
+        if expected_ids is not None and template_ids.keys() != expected_ids:
+            missing = sorted(expected_ids - template_ids.keys())
+            unexpected = sorted(template_ids.keys() - expected_ids)
+            raise DatasetSchemaError(
+                "Submission template IDs differ from questions sheet: "
+                f"missing IDs {missing}; unexpected IDs {unexpected}"
+            )
+        return list(template_ids)
     finally:
         wb.close()

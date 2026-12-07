@@ -199,6 +199,67 @@ def test_e2e_cli_run_caches_stage1_strips_filenames_logs_ledger_and_exports_stri
     assert transport.count_calls(ModelRole.TEXT_REASON) == 8
 
 
+@pytest.mark.parametrize("command", ["run", "export"])
+@pytest.mark.parametrize(
+    ("template_ids", "errors"),
+    [
+        ([], ["empty"]),
+        (["001", "002", "003", "004", "001"], ["duplicate", "001"]),
+        (["001", "002", "003"], ["missing", "004"]),
+        (["001", "002", "003", "004", "999"], ["unexpected", "999"]),
+        (["999", "002", "003", "004"], ["missing", "001", "unexpected", "999"]),
+    ],
+)
+def test_invalid_template_rejected_before_calls_or_output_changes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str,
+    template_ids: list[str], errors: list[str],
+) -> None:
+    dataset, _ = _build_synthetic_dataset(tmp_path)
+    output = tmp_path / "submission.xlsx"
+    args = [
+        "--run-id", "check", "--dataset-dir", str(dataset), "--documents-dir", "docs",
+        "--work-dir", str(tmp_path / "work"), "--output", str(output),
+    ]
+    fake = _make_fake_transport()
+    if command == "export":
+        assert main(["run", *args], transport=fake) == EXIT_OK
+    else:
+        output.write_bytes(b"prior submission")
+    original = output.read_bytes()
+    calls = fake.count_calls()
+    write_submission_template(dataset / "submission_template.xlsx", template_ids)
+
+    assert main([command, *args], transport=fake) == EXIT_ERROR
+    stderr = capsys.readouterr().err.lower()
+    assert all(fragment in stderr for fragment in errors), stderr
+    assert output.read_bytes() == original
+    assert fake.count_calls() == calls
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_reordered_template_uses_full_question_ids_and_preserves_template_order(
+    tmp_path: Path, partial: bool,
+) -> None:
+    dataset, _ = _build_synthetic_dataset(tmp_path)
+    ordered = ["004", "003", "002", "001"]
+    write_submission_template(dataset / "submission_template.xlsx", ordered)
+    args = [
+        "--run-id", "order", "--dataset-dir", str(dataset), "--documents-dir", "docs",
+        "--work-dir", str(tmp_path / "work"), "--output", str(tmp_path / "answers.xlsx"),
+    ]
+    subset = ["--ids", "001,003", "--allow-partial"] if partial else []
+    assert main(["run", *args, *subset], transport=_make_fake_transport()) == EXIT_OK
+    output = tmp_path / ("answers_partial.xlsx" if partial else "answers.xlsx")
+    wb = load_workbook(output, read_only=True)
+    try:
+        assert wb.active is not None
+        assert [row[0] for row in list(wb.active.values)[1:]] == (
+            ["003", "001"] if partial else ordered
+        )
+    finally:
+        wb.close()
+
+
 def test_e2e_cli_ids_subset_gate_and_allow_partial_and_env_injection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

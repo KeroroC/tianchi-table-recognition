@@ -15,7 +15,11 @@ from pydantic import BaseModel, ConfigDict
 
 from tianchi_table_recognition.confidence import verification_roles
 from tianchi_table_recognition.config import AppConfig
-from tianchi_table_recognition.dataset import load_dataset, load_submission_template
+from tianchi_table_recognition.dataset import (
+    load_dataset,
+    load_question_ids,
+    load_submission_template,
+)
 from tianchi_table_recognition.gateway import (
     BudgetExceededError,
     BudgetReason,
@@ -87,11 +91,11 @@ def _export_run_submission(
     config: AppConfig,
     *,
     run_id: str,
+    template_ids: Sequence[str],
     results_by_id: dict[str, QuestionResult],
     allow_partial: bool,
     output_path: Path | None,
 ) -> SubmissionExportResult:
-    template_ids = load_submission_template(config.submission_template_path)
     target_out = output_path or (config.work_dir / "submissions" / f"{run_id}.xlsx")
     return export_submission(
         template_ids,
@@ -381,6 +385,12 @@ def run_pipeline(
         selected_ids=selected_ids,
         checkpoint_ids=results_by_id.keys(),
     )
+
+    template_ids = None
+    if export and stage != RunStage.STAGE1:
+        template_ids = load_submission_template(
+            config.submission_template_path, expected_ids=loaded.all_question_ids
+        )
 
     if stage != RunStage.STAGE1 and config.verification_mode == VerificationMode.CROSS_MODEL:
         for visual in {q.question_type == QuestionType.STRUCTURE for q in loaded.questions}:
@@ -694,10 +704,11 @@ def run_pipeline(
     )
 
     submission_result: SubmissionExportResult | None = None
-    if export and final_status == RunStatus.COMPLETED:
+    if template_ids is not None and final_status == RunStatus.COMPLETED:
         submission_result = _export_run_submission(
             config,
             run_id=active_run_id,
+            template_ids=template_ids,
             results_by_id=results_by_id,
             allow_partial=allow_partial,
             output_path=output_path,
@@ -733,10 +744,14 @@ def export_existing_run(
     if not store.results_path.is_file():
         raise FileNotFoundError(f"Run results not found: {store.results_path}")
 
+    template_ids = load_submission_template(
+        config.submission_template_path, expected_ids=load_question_ids(config.questions_path)
+    )
     results_by_id = store.load_results()
     return _export_run_submission(
         config,
         run_id=run_id,
+        template_ids=template_ids,
         results_by_id=results_by_id,
         allow_partial=allow_partial,
         output_path=output_path,
