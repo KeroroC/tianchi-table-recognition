@@ -562,13 +562,13 @@ class ModelGateway:
         started = time.perf_counter()
         try:
             response = self._transport.send(request)
-        except Exception as exc:
+        except (KeyboardInterrupt, Exception) as exc:
             self._append_ledger_entry(
                 request=request,
                 response=None,
                 latency_ms=round((time.perf_counter() - started) * 1000, 2),
                 status="error",
-                error=str(exc),
+                error=str(exc) or type(exc).__name__,
                 attempt=attempt,
             )
             raise

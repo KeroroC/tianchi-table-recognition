@@ -23,7 +23,7 @@ from tianchi_table_recognition.models import (
     RunStatus,
     SolverPath,
 )
-from tianchi_table_recognition.run_store import RunStore
+from tianchi_table_recognition.run_store import RunStore, RunUsage
 from tianchi_table_recognition.validator import validate_submission_answer
 
 
@@ -84,6 +84,8 @@ class TokenUsageSummary(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     total_calls: int = 0
+    unlogged_calls: int = 0
+    unlogged_cost_cny: float = 0.0
     ok_calls: int = 0
     error_calls: int = 0
     prompt_tokens: int = 0
@@ -327,18 +329,18 @@ class _RoleUsageAccumulator:
         return cls(model_ids=set())
 
 
-def _aggregate_token_usage(ledger_entries: list[dict[str, Any]]) -> TokenUsageSummary:
+def _aggregate_token_usage(
+    ledger_entries: list[dict[str, Any]], meta: Mapping[str, Any]
+) -> TokenUsageSummary:
     role_acc: dict[str, _RoleUsageAccumulator] = {
         role.value: _RoleUsageAccumulator.create() for role in ModelRole
     }
 
-    total_calls = 0
     ok_calls = 0
     error_calls = 0
     total_prompt = 0
     total_completion = 0
     total_tokens_sum = 0
-    total_cost = 0.0
 
     for entry in ledger_entries:
         role_raw = str(entry.get("model_role") or "unknown")
@@ -360,7 +362,6 @@ def _aggregate_token_usage(ledger_entries: list[dict[str, Any]]) -> TokenUsageSu
         is_ok = str(entry.get("status") or "ok") == "ok"
 
         bucket.calls += 1
-        total_calls += 1
         if is_ok:
             bucket.ok_calls += 1
             ok_calls += 1
@@ -376,7 +377,6 @@ def _aggregate_token_usage(ledger_entries: list[dict[str, Any]]) -> TokenUsageSu
         total_prompt += prompt_tok
         total_completion += completion_tok
         total_tokens_sum += entry_total_tok
-        total_cost += cost_cny
 
     by_role = {
         role_name: ModelRoleUsage(
@@ -393,14 +393,17 @@ def _aggregate_token_usage(ledger_entries: list[dict[str, Any]]) -> TokenUsageSu
         for role_name, data in role_acc.items()
     }
 
+    usage = RunUsage.from_ledger(meta, ledger_entries)
     return TokenUsageSummary(
-        total_calls=total_calls,
+        total_calls=usage.calls_used,
+        unlogged_calls=usage.unlogged_calls,
+        unlogged_cost_cny=usage.unlogged_cost_cny,
         ok_calls=ok_calls,
         error_calls=error_calls,
         prompt_tokens=total_prompt,
         completion_tokens=total_completion,
         total_tokens=total_tokens_sum,
-        estimated_cost_cny=round(total_cost, 8),
+        estimated_cost_cny=usage.cost_cny_used,
         by_model_role=by_role,
     )
 
@@ -611,7 +614,7 @@ def build_health_report(store: RunStore) -> HealthReport:
             trigger_rate=_safe_rate(sampled_count, graded_count),
             self_consistency_rate=_safe_rate(consensus_count, sampled_count),
         ),
-        token_usage=_aggregate_token_usage(ledger_entries),
+        token_usage=_aggregate_token_usage(ledger_entries, meta),
     )
 
 
@@ -785,6 +788,11 @@ def render_health_report_markdown(report: HealthReport) -> str:
             f"{usage.calls} ({usage.ok_calls}/{usage.error_calls}) | "
             f"{usage.prompt_tokens} | {usage.completion_tokens} | {usage.total_tokens} | "
             f"{usage.estimated_cost_cny:.6f} |"
+        )
+    if tu.unlogged_calls or tu.unlogged_cost_cny:
+        lines.append(
+            f"| Historical usage without ledger entries | - | {tu.unlogged_calls} (—/—) | "
+            f"— | — | — | {tu.unlogged_cost_cny:.6f} |"
         )
     lines.append(
         f"| **Total** | - | {tu.total_calls} ({tu.ok_calls}/{tu.error_calls}) | "

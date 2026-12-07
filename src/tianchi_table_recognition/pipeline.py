@@ -46,7 +46,12 @@ from tianchi_table_recognition.reporting import (
     write_health_reports,
 )
 from tianchi_table_recognition.rerecognition import LocalRerecognizer
-from tianchi_table_recognition.run_store import RunResumeError, RunStore, is_question_completed
+from tianchi_table_recognition.run_store import (
+    RunResumeError,
+    RunStore,
+    RunUsage,
+    is_question_completed,
+)
 from tianchi_table_recognition.stage1 import (
     DocumentExtractionResult,
     PageArtifactCache,
@@ -364,8 +369,7 @@ def run_pipeline(
 
     existing_meta: dict[str, Any] | None = None
     results_by_id: dict[str, QuestionResult] = {}
-    prior_calls_used = 0
-    prior_cost_cny_used = 0.0
+    prior_usage = RunUsage()
     if resume:
         if not store.exists():
             raise FileNotFoundError(f"Cannot resume missing Run directory: {run_dir}")
@@ -373,7 +377,7 @@ def run_pipeline(
         if selected_ids is None and existing_meta and existing_meta.get("selected_ids"):
             selected_ids = list(existing_meta["selected_ids"])
         results_by_id = store.load_results()
-        prior_calls_used, prior_cost_cny_used = store.load_prior_usage(existing_meta)
+        prior_usage = RunUsage.from_ledger(existing_meta or {}, store.load_ledger_entries())
 
     loaded = load_dataset(
         config.questions_path,
@@ -429,8 +433,8 @@ def run_pipeline(
         "question_count": len(loaded.questions),
         "resumed_skipped_count": skipped_count,
         "invalidated_checkpoints": invalidated,
-        "calls_used": prior_calls_used,
-        "cost_cny_used": prior_cost_cny_used,
+        "calls_used": prior_usage.calls_used,
+        "cost_cny_used": prior_usage.cost_cny_used,
         "budget": {
             "max_concurrency": config.max_concurrency,
             "max_retries": config.max_retries,
@@ -447,13 +451,11 @@ def run_pipeline(
             for key, ref in loaded.documents.items()
         },
     }
-    if not store.ledger_path.is_file() and (prior_calls_used or prior_cost_cny_used):
+    if prior_usage.unlogged_calls or prior_usage.unlogged_cost_cny:
         run_meta["usage_before_ledger"] = {
-            "calls_used": prior_calls_used,
-            "cost_cny_used": prior_cost_cny_used,
+            "calls_used": prior_usage.unlogged_calls,
+            "cost_cny_used": prior_usage.unlogged_cost_cny,
         }
-    elif existing_meta and "usage_before_ledger" in existing_meta:
-        run_meta["usage_before_ledger"] = existing_meta["usage_before_ledger"]
     store.save_meta(run_meta)
 
     gateway = ModelGateway(
@@ -461,8 +463,8 @@ def run_pipeline(
         transport=transport,
         run_id=active_run_id,
         ledger_path=store.ledger_path,
-        initial_calls_used=prior_calls_used,
-        initial_cost_cny_used=prior_cost_cny_used,
+        initial_calls_used=prior_usage.calls_used,
+        initial_cost_cny_used=prior_usage.cost_cny_used,
     )
     cache_dir = config.work_dir / "cache"
     cache = PageArtifactCache(cache_dir)

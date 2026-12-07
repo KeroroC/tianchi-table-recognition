@@ -34,6 +34,7 @@ from tianchi_table_recognition.models import (
     SolverPath,
 )
 from tianchi_table_recognition.pipeline import run_pipeline
+from tianchi_table_recognition.reporting import compare_runs
 from tianchi_table_recognition.run_store import RunResumeError, RunStore
 from tianchi_table_recognition.stage1 import (
     PageArtifactCache,
@@ -483,9 +484,40 @@ def test_pipeline_resumes_from_hard_crash_checkpoints_with_truncated_line(tmp_pa
     assert called_qids == ["002", "003"]
 
 
-@pytest.mark.parametrize("ledger_present", [True, False])
+def test_resume_counts_interrupted_request_against_call_limit(tmp_path: Path) -> None:
+    _, cfg, _ = _build_resilience_dataset(tmp_path, num_questions=1)
+    cfg = cfg.model_copy(update={"max_concurrency": 1, "max_calls": 2})
+
+    def interrupt_during_answer(request: TransportRequest) -> TransportResponse:
+        if request.question_id:
+            raise KeyboardInterrupt
+        return TransportResponse(content=_stage1_json(), prompt_tokens=10, completion_tokens=5)
+
+    transport = FakeModelTransport(handler=interrupt_during_answer)
+    interrupted = run_pipeline(cfg, transport, run_id="interrupted")
+    assert interrupted.status == RunStatus.INTERRUPTED
+    assert interrupted.calls_used == transport.count_calls() == 2
+    ledger = RunStore(interrupted.run_dir).load_ledger_entries()
+    assert [(entry["status"], entry["question_id"]) for entry in ledger] == [
+        ("ok", None), ("error", "001"),
+    ]
+
+    resumed = FakeModelTransport(question_responses={"001": "42"})
+    halted = run_pipeline(cfg, resumed, run_id="interrupted", resume=True)
+    assert resumed.count_calls() == 0
+    assert halted.status == RunStatus.BUDGET_EXCEEDED
+    assert halted.calls_used == 2
+
+    raised_cap = cfg.model_copy(update={"max_calls": 3})
+    finished = run_pipeline(raised_cap, resumed, run_id="interrupted", resume=True)
+    assert resumed.count_calls() == 1
+    assert finished.status == RunStatus.COMPLETED
+    assert finished.calls_used == 3
+
+
+@pytest.mark.parametrize("ledger_state", ["intact", "missing", "partial"])
 def test_resume_legacy_result_recomputes_once_and_keeps_usage(
-    tmp_path: Path, ledger_present: bool,
+    tmp_path: Path, ledger_state: str,
 ) -> None:
     _, cfg, _ = _build_resilience_dataset(tmp_path, num_questions=2)
     first = FakeModelTransport(
@@ -494,13 +526,22 @@ def test_resume_legacy_result_recomputes_once_and_keeps_usage(
     )
     initial = run_pipeline(cfg, first, run_id="legacy")
     store = RunStore(initial.run_dir)
+    reference = RunStore(initial.run_dir.with_name("reference"))
+    reference.save_meta({
+        "run_id": "reference",
+        "calls_used": initial.calls_used,
+        "cost_cny_used": initial.cost_cny_used,
+    })
     # Legacy consolidated results predate fingerprints. Keep 002 as a modern checkpoint.
     snapshot = json.loads(store.results_path.read_text())
     snapshot["001"].pop("input_fingerprint")
     store.results_path.write_text(json.dumps(snapshot))
     store.checkpoints_path.unlink()
-    if not ledger_present:
+    if ledger_state == "missing":
         store.ledger_path.unlink()
+    elif ledger_state == "partial":
+        entries = store.ledger_path.read_text().splitlines(keepends=True)
+        store.ledger_path.write_text("".join(entries[1:]))
 
     resumed = FakeModelTransport(question_responses={"001": "99"})
     capped = cfg.model_copy(update={"max_calls": initial.calls_used})
@@ -519,10 +560,25 @@ def test_resume_legacy_result_recomputes_once_and_keeps_usage(
     assert recalc.cost_cny_used > initial.cost_cny_used
     assert recalc.skipped_count == 1
     assert store.load_results()["001"].answer == "99"
+    # A crash after appending the new call can leave the last metadata snapshot behind.
+    meta = store.load_meta() or {}
+    meta.update(calls_used=initial.calls_used, cost_cny_used=initial.cost_cny_used)
+    store.save_meta(meta)
     repeat = run_pipeline(cfg, resumed, run_id="legacy", resume=True)
     assert repeat.skipped_count == 2
     assert (repeat.calls_used, repeat.cost_cny_used) == (recalc.calls_used, recalc.cost_cny_used)
     assert resumed.count_calls() == 1
+    usage = json.loads(store.health_report_json_path.read_text())["token_usage"]
+    assert usage["total_calls"] == repeat.calls_used
+    assert usage["estimated_cost_cny"] == pytest.approx(repeat.cost_cny_used)
+    entries = store.load_ledger_entries()
+    assert usage["unlogged_calls"] == repeat.calls_used - len(entries)
+    assert usage["total_tokens"] == sum(entry["total_tokens"] for entry in entries)
+    if ledger_state != "intact":
+        assert "Historical usage without ledger entries" in store.health_report_md_path.read_text()
+    comparison = compare_runs(reference, store)
+    assert comparison.total_calls.delta == 1
+    assert comparison.estimated_cost_cny.delta == pytest.approx(entries[-1]["estimated_cost_cny"])
 
 
 def test_resume_subset_drops_stale_answers_outside_selection(tmp_path: Path) -> None:

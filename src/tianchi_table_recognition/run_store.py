@@ -6,6 +6,7 @@ import json
 import os
 import threading
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,36 @@ _CHECKPOINT_ADAPTER = TypeAdapter(QuestionResult | _InvalidatedCheckpoints)
 
 class RunResumeError(ValueError):
     """Raised when --resume is invoked without a valid existing Run."""
+
+
+@dataclass(frozen=True)
+class RunUsage:
+    """Known cumulative usage, including historical usage without audit entries."""
+
+    calls_used: int = 0
+    cost_cny_used: float = 0.0
+    unlogged_calls: int = 0
+    unlogged_cost_cny: float = 0.0
+
+    @classmethod
+    def from_ledger(
+        cls, meta: Mapping[str, Any], entries: Sequence[Mapping[str, Any]]
+    ) -> RunUsage:
+        logged_calls = len(entries)
+        logged_cost = round(
+            sum(float(entry.get("estimated_cost_cny") or 0) for entry in entries), 8
+        )
+        baseline = meta.get("usage_before_ledger") or {}
+        # Metadata can be newer than a partial ledger, or older than entries written
+        # after the last checkpoint. The persisted gap must survive either case.
+        calls = max(
+            int(meta.get("calls_used") or 0), logged_calls + int(baseline.get("calls_used") or 0)
+        )
+        cost = max(
+            float(meta.get("cost_cny_used") or 0),
+            logged_cost + float(baseline.get("cost_cny_used") or 0),
+        )
+        return cls(calls, round(cost, 8), calls - logged_calls, round(cost - logged_cost, 8))
 
 
 def is_question_completed(result: QuestionResult | None) -> bool:
@@ -135,21 +166,9 @@ class RunStore:
             return self._read_ledger_entries_unlocked()
 
     def load_prior_usage(self, meta: Mapping[str, Any] | None = None) -> tuple[int, float]:
-        """Recover cumulative calls_used and cost_cny_used from ledger or run_meta."""
-        with self._lock:
-            if self.ledger_path.is_file():
-                entries = self._read_ledger_entries_unlocked()
-                baseline = (meta or {}).get("usage_before_ledger") or {}
-                calls = int(baseline.get("calls_used", 0)) + len(entries)
-                cost_cny = float(baseline.get("cost_cny_used", 0.0)) + sum(
-                    float(entry.get("estimated_cost_cny") or 0.0) for entry in entries
-                )
-                return calls, round(cost_cny, 8)
-            if meta is not None:
-                return int(meta.get("calls_used") or 0), round(
-                    float(meta.get("cost_cny_used") or 0.0), 8
-                )
-            return 0, 0.0
+        """Recover cumulative calls and estimated cost from the available Run records."""
+        usage = RunUsage.from_ledger(meta or {}, self.load_ledger_entries())
+        return usage.calls_used, usage.cost_cny_used
 
     def _append_checkpoint(self, record: QuestionResult | _InvalidatedCheckpoints) -> None:
         line = record.model_dump_json().encode() + b"\n"
