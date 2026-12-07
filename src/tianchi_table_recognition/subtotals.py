@@ -9,23 +9,29 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 
-from tianchi_table_recognition.models import TableGrid
+from tianchi_table_recognition.models import TableGrid, TableSubtotalOutcome
 
 _TOLERANCE = Decimal("0.01")
 _AMOUNT = re.compile(r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?")
-_LABELS = {"小计", "合计", "总计", "subtotal", "total", "grandtotal"}
+_TOTAL_SUFFIX = re.compile(
+    r"(小\s*计|合\s*计|总\s*计|\b(?:sub[\s-]*total|grand\s*total|total))"
+    r"\s*(?:\((?:元|万元|亿元|USD|RMB|CNY)\))?\s*:?\s*$",
+    re.I,
+)
+_OCR_NUMBER = re.compile(r"(?=.*[0-9])(?=.*[OoIl])[+()0-9OoIl.,-]+")
 _IDENTIFIER = re.compile(
-    r"编号|序号|编码|代码|日期|^(?:年份|年度|年)$|\b(?:id|no|year|date|code)\b",
+    r"编号|序号|编码|代码|日期|排名|名次|^(?:年份|年度|年)$|\b(?:id|no|year|date|code|rank|ranking)\b",
     re.I,
 )
 _NON_ADDITIVE = re.compile(
-    r"比率|百分比|占比|单价|均价|百分率|增长率|%|\b(?:rate|ratio|percent|unit price)\b",
+    r"率|百分比|占比|单价|均价|%|\b(?:rate|ratio|percent|unit price)\b",
     re.I,
 )
 
 
-def _total_label(text: str) -> str:
-    return re.sub(r"[\s-]+", "", text.casefold()).rstrip(":")
+def _total_label(text: str) -> str | None:
+    match = _TOTAL_SUFFIX.search(text)
+    return re.sub(r"[\s-]+", "", match[1].casefold()) if match else None
 
 
 def _amount(text: str | None) -> Decimal | None:
@@ -64,7 +70,13 @@ class SubtotalChecks:
         strongest = max(failed.values())
         return sorted(
             (index for index in failed if failed[index] == strongest),
-            key=lambda i: (passed[i], not table.cells[i].uncertain, i not in totals, i),
+            key=lambda i: (
+                _amount(table.cells[i].text) is not None,
+                passed[i],
+                not table.cells[i].uncertain,
+                i not in totals,
+                i,
+            ),
         )
 
 
@@ -116,7 +128,7 @@ def check_subtotals(table: TableGrid, *, continuation: bool = False) -> Subtotal
         text = unicodedata.normalize("NFKC", cell.text or "").strip()
         label = _total_label(text)
         # Interpret an aggregate header only when it identifies one column.
-        if cell.colspan == 1 and label in _LABELS:
+        if cell.colspan == 1 and label is not None:
             col_labels[cell.col] = label
         covered = range(cell.col, cell.col + cell.colspan)
         if _IDENTIFIER.search(text):
@@ -125,13 +137,20 @@ def check_subtotals(table: TableGrid, *, continuation: bool = False) -> Subtotal
             non_additive.update(c.col for c in table.cells if c.col in covered)
 
     first_numeric: dict[int, int] = {}
+    misread: set[int] = set()
     for index, cell in enumerate(table.cells):
         if cell.row < table.header_row_count or cell.col in identifiers:
             continue
-        if cell.rowspan == cell.colspan == 1 and _amount(cell.text) is not None:
-            first_numeric[cell.row] = min(cell.col, first_numeric.get(cell.row, cell.col))
-            if cell.col not in non_additive:
-                numbers[cell.row, cell.col] = index
+        text = unicodedata.normalize("NFKC", cell.text or "").strip()
+        if cell.rowspan != 1 or cell.colspan != 1:
+            continue
+        if _amount(text) is None:
+            if not _OCR_NUMBER.fullmatch(text):
+                continue
+            misread.add(index)
+        first_numeric[cell.row] = min(cell.col, first_numeric.get(cell.row, cell.col))
+        if cell.col not in non_additive:
+            numbers[cell.row, cell.col] = index
     if not numbers:
         return SubtotalChecks(())
 
@@ -139,7 +158,7 @@ def check_subtotals(table: TableGrid, *, continuation: bool = False) -> Subtotal
         if cell.rowspan == 1 and cell.col < first_numeric.get(cell.row, -1):
             text = unicodedata.normalize("NFKC", cell.text or "")
             label = _total_label(text)
-            if label in _LABELS:
+            if label is not None:
                 row_labels[cell.row] = label
     vertical = _axis_relations(
         row_labels,
@@ -154,7 +173,14 @@ def check_subtotals(table: TableGrid, *, continuation: bool = False) -> Subtotal
         first=min(first_numeric.values()),
         lanes=first_numeric.keys(),
     )
-    return SubtotalChecks((*vertical, *horizontal))
+    # One digit/letter substitution can be located using its numeric peers.
+    return SubtotalChecks(
+        tuple(
+            relation
+            for relation in (*vertical, *horizontal)
+            if len(misread.intersection(relation)) <= 1
+        )
+    )
 
 
 @dataclass
@@ -174,6 +200,14 @@ class TableSubtotalReview:
             return None
         suspects = checks.suspects(table)
         return cls(checks, table, suspects, not suspects, not suspects)
+
+    def outcome(self, page_index: int) -> TableSubtotalOutcome:
+        return TableSubtotalOutcome(
+            page_index=page_index,
+            table_id=self.accepted.table_id,
+            initial_passed=self.initial_passed,
+            final_passed=self.final_passed,
+        )
 
     def consider(self, trial: TableGrid) -> TableGrid:
         self.suspects = self.checks.suspects(trial)

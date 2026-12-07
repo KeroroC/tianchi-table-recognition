@@ -17,6 +17,7 @@ from tianchi_table_recognition.models import (
     RunStage,
     RunStatus,
     SolverPath,
+    TableSubtotalOutcome,
 )
 from tianchi_table_recognition.reporting import (
     AnswerChangeKind,
@@ -661,3 +662,30 @@ def test_local_rerecognition_correction_rate_fallback_and_compare_delta(tmp_path
     assert cmp.local_rerecognition_correction_rate.delta == 0.25
     cmp_md = render_comparison_markdown(cmp)
     assert "75.00%" in cmp_md
+
+
+def test_shared_table_with_an_unresolved_question_view_is_not_a_final_pass(tmp_path: Path) -> None:
+    results = [
+        QuestionResult(
+            question_id=qid,
+            document_key="doc",
+            question_type=QuestionType.EXTRACT,
+            answer_format=AnswerFormat.NUMBER,
+            answer=answer,
+            status="ok",
+            subtotal_checks=(
+                TableSubtotalOutcome(
+                    page_index=0,
+                    table_id="monthly",
+                    initial_passed=False,
+                    final_passed=passed,
+                ),
+            ),
+        )
+        for qid, answer, passed in [("q1", "10", True), ("q2", "19", False)]
+    ]
+    report = build_health_report(_seed_run(tmp_path / "run", run_id="run", results=results))
+    assert report.subtotal_check.checked_count == 1
+    assert report.subtotal_check.initial_pass_rate == 0
+    assert report.subtotal_check.repaired_count == 0
+    assert report.subtotal_check.pass_rate == 0

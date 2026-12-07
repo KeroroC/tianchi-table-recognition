@@ -19,7 +19,8 @@ low_res_upscale_factor = 2
 clahe_clip_limit = 2.0
 clahe_tile_grid_size = 8
 table_region_margin_px = 12
-enable_local_rerecognition = false
+# Omit enable_local_rerecognition for subtotal-triggered crops only.
+# Set true to also verify low-confidence answers or false to disable all local crops.
 local_rerecognition_max_attempts = 2
 local_rerecognition_margin_px = 8
 local_rerecognition_max_cells_per_round = 3

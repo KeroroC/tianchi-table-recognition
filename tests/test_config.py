@@ -37,7 +37,7 @@ def test_load_config_reads_repo_defaults() -> None:
     assert cfg.clahe_clip_limit == 2.0
     assert cfg.clahe_tile_grid_size == 8
     assert cfg.table_region_margin_px == 12
-    assert cfg.enable_local_rerecognition is False
+    assert cfg.enable_local_rerecognition is None
     assert cfg.local_rerecognition_max_attempts == 2
     assert cfg.local_rerecognition_margin_px == 8
     assert cfg.local_rerecognition_max_cells_per_round == 3

@@ -456,15 +456,12 @@ def run_pipeline(
     page_store = OriginalPageStore(cache_dir)
     extractor = VisionPageExtractor(gateway=gateway)
     validator = AnswerValidator(gateway=gateway)
-    rerecognizer = (
-        LocalRerecognizer(
-            gateway=gateway,
-            max_attempts=config.local_rerecognition_max_attempts,
-            margin_px=config.local_rerecognition_margin_px,
-            max_cells_per_round=config.local_rerecognition_max_cells_per_round,
-        )
-        if config.enable_local_rerecognition
-        else None
+    rerecognizer = LocalRerecognizer(
+        gateway=gateway,
+        enabled=config.enable_local_rerecognition,
+        max_attempts=config.local_rerecognition_max_attempts,
+        margin_px=config.local_rerecognition_margin_px,
+        max_cells_per_round=config.local_rerecognition_max_cells_per_round,
     )
     solver = Stage2Router(gateway=gateway, validator=validator, rerecognizer=rerecognizer)
     preprocessing_options = Stage1PreprocessingOptions(
@@ -564,7 +561,7 @@ def run_pipeline(
             gateway=gateway,
             status=halt_status,
             budget_error=budget_error,
-            local_rerecognition_enabled=config.enable_local_rerecognition,
+            local_rerecognition_enabled=config.enable_local_rerecognition is True,
         )
         return _build_summary(
             run_id=active_run_id,
@@ -666,7 +663,7 @@ def run_pipeline(
         gateway=gateway,
         status=final_status,
         budget_error=budget_error,
-        local_rerecognition_enabled=config.enable_local_rerecognition,
+        local_rerecognition_enabled=config.enable_local_rerecognition is True,
     )
 
     submission_result: SubmissionExportResult | None = None

@@ -100,7 +100,7 @@ class ExtractSolver:
                 validator=self._validator,
                 question=question,
                 raw_answer=response.content,
-                artifact=located.pages,
+                artifact=located,
                 solver_path=SolverPath.EXTRACT,
             )
         except (ComplianceError, BudgetExceededError):
@@ -229,7 +229,7 @@ class ThinkingSolver:
                 validator=self._validator,
                 question=question,
                 raw_answer=sandbox_result.answer,
-                artifact=located.pages,
+                artifact=located,
                 solver_path=SolverPath.THINKING_PYTHON,
                 fallback_no_python=False,
                 python_retry_count=retry_count,
@@ -249,7 +249,7 @@ class ThinkingSolver:
                 validator=self._validator,
                 question=question,
                 raw_answer=fallback_response.content,
-                artifact=located.pages,
+                artifact=located,
                 solver_path=SolverPath.FALLBACK_NO_PYTHON,
                 fallback_no_python=True,
                 python_retry_count=retry_count,
@@ -284,8 +284,9 @@ class Stage2Router:
     ) -> None:
         shared_validator = validator or AnswerValidator(gateway=gateway)
         shared_locator = locator or TableLocator()
-        self._visual_enabled = rerecognizer is not None
-        self._rerecognizer = rerecognizer or LocalRerecognizer(gateway, locator=shared_locator)
+        self._rerecognizer = rerecognizer or LocalRerecognizer(
+            gateway, locator=shared_locator, enabled=None,
+        )
         self._extract_solver = ExtractSolver(
             gateway=gateway,
             validator=shared_validator,
@@ -336,5 +337,4 @@ class Stage2Router:
             preserved_pages=preserved_pages,
             initial_result=solve(question, artifacts),
             re_solve=partial(solve, question),
-            visual_enabled=self._visual_enabled,
         )

@@ -34,13 +34,13 @@ from tianchi_table_recognition.models import (
     TableSubtotalOutcome,
 )
 from tianchi_table_recognition.preprocessing import PreparedPage
-from tianchi_table_recognition.subtotals import TableSubtotalReview
 from tianchi_table_recognition.text_matching import (
     extract_search_tokens,
     normalize_text_for_match,
     strip_json_fences,
     token_overlap_score,
 )
+from tianchi_table_recognition.validator import AnswerValidator
 
 DEFAULT_CROP_MAX_EDGE = 4096
 LOCAL_RERECOGNITION_STAGE = "stage2_local_rerecognition"
@@ -502,6 +502,7 @@ class LocalRerecognizer:
         self,
         gateway: ModelGateway,
         *,
+        enabled: bool | None = True,
         max_attempts: int = 2,
         margin_px: int = 8,
         max_cells_per_round: int = 3,
@@ -515,6 +516,7 @@ class LocalRerecognizer:
             raise ValueError(f"margin_px must be >= 0, got {margin_px}")
         if max_cells_per_round < 1:
             raise ValueError(f"max_cells_per_round must be >= 1, got {max_cells_per_round}")
+        self._enabled = enabled
         self._gateway = gateway
         self._max_attempts = max_attempts
         self._margin_px = margin_px
@@ -586,29 +588,22 @@ class LocalRerecognizer:
         preserved_pages: Sequence[PreparedPage],
         initial_result: QuestionResult,
         re_solve: Callable[[Sequence[PageArtifact]], QuestionResult],
-        visual_enabled: bool = True,
     ) -> QuestionResult:
         """Inspect triggers, crop 2x/4x from original images via VISION_VERIFY, and re-solve."""
+        if initial_result.raw_answer is not None and self._enabled is not True:
+            if self._enabled is False or all(
+                check.final_passed for check in initial_result.subtotal_checks
+            ):
+                return initial_result
+
         working_artifacts = [artifacts] if isinstance(artifacts, PageArtifact) else list(artifacts)
         located = self._locator.locate(question, working_artifacts)
-        reviews = {}
-        for item in located.tables:
-            review = TableSubtotalReview.start(item.table, continuation=item.is_continuation)
-            if review is not None:
-                reviews[item.page_index, item.table.table_id] = review
+        reviews = AnswerValidator.review_subtotals(located)
 
         def outcomes() -> tuple[TableSubtotalOutcome, ...]:
-            return tuple(
-                TableSubtotalOutcome(
-                    page_index=page,
-                    table_id=table_id,
-                    initial_passed=review.initial_passed,
-                    final_passed=review.final_passed,
-                )
-                for (page, table_id), review in reviews.items()
-            )
+            return tuple(review.outcome(page) for (page, _), review in reviews.items())
 
-        if not visual_enabled:
+        if self._enabled is False:
             return initial_result.model_copy(update={"subtotal_checks": outcomes()})
 
         pages_by_index = {page.page_index: page for page in preserved_pages}
@@ -643,21 +638,32 @@ class LocalRerecognizer:
             crops = list(
                 islice(self._crops(suspects, pages_by_index, scale), self._max_cells_per_round)
             )
-            subtotal_trial = bool(crops)
+            subtotal_cells = {ref.key for ref, _ in crops}
             triggers: list[str] = [RerecognitionTrigger.SUBTOTAL_MISMATCH] if suspects else []
             candidates = suspects
-            if question.question_type in (QuestionType.EXTRACT, QuestionType.THINKING):
+            if self._enabled and question.question_type in (
+                QuestionType.EXTRACT,
+                QuestionType.THINKING,
+            ):
                 targets = _select_target_cells(question, located)
                 answer_triggers = _detect_triggers(question, located, targets, current_result)
                 triggers.extend(answer_triggers)
-                if answer_triggers and not crops:
-                    answer_candidates = _select_candidate_cells(
-                        targets,
-                        answer_triggers,
-                        max_cells=self._max_cells_per_round,
-                    )
+                available = self._max_cells_per_round - len(crops)
+                if answer_triggers and available:
+                    answer_candidates = [
+                        ref
+                        for ref in _select_candidate_cells(
+                            targets,
+                            answer_triggers,
+                            max_cells=self._max_cells_per_round,
+                        )
+                        if ref.key not in subtotal_cells
+                        and (not subtotal_cells or ref.cell.uncertain or ref.cell.text is None)
+                    ]
                     candidates = [*suspects, *answer_candidates]
-                    crops = list(self._crops(answer_candidates, pages_by_index, scale))
+                    crops.extend(
+                        islice(self._crops(answer_candidates, pages_by_index, scale), available)
+                    )
             if not triggers:
                 break
             all_triggers.extend(triggers)
@@ -677,7 +683,7 @@ class LocalRerecognizer:
                     continue
                 any_invoked = True
                 new_text, still_uncertain = reading
-                if subtotal_trial:
+                if ref.key in subtotal_cells:
                     if new_text is None or still_uncertain:
                         continue
                     if new_text == ref.cell.text:
@@ -696,17 +702,23 @@ class LocalRerecognizer:
 
             attempts_done += 1
             accepted_pages: list[PageArtifact] = []
+            newly_balanced = False
             for artifact in working_artifacts:
                 tables = []
                 for table in artifact.tables:
                     review = reviews.get((artifact.page_index, table.table_id))
-                    tables.append(review.consider(table) if review is not None else table)
+                    if review is not None:
+                        was_balanced = review.final_passed
+                        table = review.consider(table)
+                        newly_balanced |= review.final_passed and not was_balanced
+                    tables.append(table)
                 accepted_pages.append(artifact.model_copy(update={"tables": tables}))
-            if subtotal_trial and accepted_pages == last_solved_pages:
+            if subtotal_cells and accepted_pages == last_solved_pages:
                 continue
             current_result = re_solve(accepted_pages)
             last_solved_pages = accepted_pages
-            if current_result.status == "ok" and current_result.answer is not None:
+            # A validated correction invalidates answers derived from the misread view.
+            if newly_balanced or current_result.status == "ok":
                 best_result = current_result
             elif initial_result.status != "ok" and best_result.status != "ok":
                 best_result = current_result

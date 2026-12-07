@@ -210,7 +210,7 @@ class StructureSolver:
                     validator=self._validator,
                     question=question,
                     raw_answer=det_answer,
-                    artifact=located.pages,
+                    artifact=located,
                     solver_path=SolverPath.STRUCTURE_DETERMINISTIC,
                     vision_verified=False,
                 )
@@ -252,7 +252,7 @@ class StructureSolver:
                 validator=self._validator,
                 question=question,
                 raw_answer=response.content,
-                artifact=located.pages,
+                artifact=located,
                 solver_path=SolverPath.STRUCTURE_VISION_VERIFY,
                 vision_verified=True,
             )

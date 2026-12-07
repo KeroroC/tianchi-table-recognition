@@ -2039,10 +2039,13 @@ def test_e2e_cli_quality_routing_and_table_region_cropping_with_cache_isolation(
     assert len(list((work_dir / "cache" / "page_artifacts").glob("*.json"))) == 10
 
 
-@pytest.mark.parametrize("misread", [True, False])
+@pytest.mark.parametrize(
+    ("misread", "disable_crops"), [(True, False), (False, False), (True, True)]
+)
 def test_subtotal_repair_recomputes_answers_and_reports_per_table(
     tmp_path: Path,
     misread: bool,
+    disable_crops: bool,
 ) -> None:
     dataset = tmp_path / "dataset"
     create_synthetic_image(dataset / "docs" / "monthly.png")
@@ -2090,7 +2093,7 @@ def test_subtotal_repair_recomputes_answers_and_reports_per_table(
             str(work),
             "--run-id",
             "subtotal",
-            "--local-rerecognition",
+            *(["--no-local-rerecognition"] if disable_crops else []),
             "--output",
             str(output),
         ],
@@ -2098,14 +2101,19 @@ def test_subtotal_repair_recomputes_answers_and_reports_per_table(
     )
     assert rc == EXIT_OK
     wb = load_workbook(output)
-    assert list(wb.active.values)[1:] == [("q1", "10"), ("q2", "20")]
+    repaired = misread and not disable_crops
+    balanced = not misread or repaired
+    expected = [("q1", "10"), ("q2", "20")] if balanced else [("q1", "19"), ("q2", "38")]
+    assert list(wb.active.values)[1:] == expected
     wb.close()
     assert transport.count_calls(ModelRole.VISION_EXTRACT) == 1
-    assert transport.count_calls(ModelRole.VISION_VERIFY) == (2 if misread else 0)
+    assert transport.count_calls(ModelRole.VISION_VERIFY) == (2 if repaired else 0)
     report_dir = work / "runs" / "subtotal"
     metrics = json.loads((report_dir / "health_report.json").read_text())["subtotal_check"]
     assert metrics["checked_count"] == 1
     assert metrics["initial_pass_rate"] == (0.0 if misread else 1.0)
-    assert metrics["repaired_count"] == int(misread)
-    assert metrics["pass_rate"] == 1.0
-    assert "100.00%" in (report_dir / "health_report.md").read_text()
+    assert metrics["repaired_count"] == int(repaired)
+    assert metrics["pass_rate"] == float(balanced)
+    markdown = (report_dir / "health_report.md").read_text()
+    assert f"| Subtotal Repairs | enabled | {int(repaired)} tables |" in markdown
+    assert f"| Row/Col Subtotal Check | enabled | {int(balanced)}/1 passed |" in markdown

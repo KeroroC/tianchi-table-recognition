@@ -71,7 +71,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--local-rerecognition",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable Layer 4 bbox-driven 2x/4x local visual re-recognition in Stage 2",
+        help="Default: reread subtotal mismatches. Enable to also reread low-confidence "
+        "answers, or disable to skip all local visual rereads.",
     )
     run_parser.add_argument("--local-rerecognition-max-attempts", type=int, default=None)
     run_parser.add_argument("--max-concurrency", type=int, default=None)

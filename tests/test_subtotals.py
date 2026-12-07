@@ -84,3 +84,49 @@ def test_quantity_times_unit_price_is_not_a_horizontal_sum() -> None:
         ]
     )
     assert not check_subtotals(table).relations
+
+
+def test_qualified_subtotals_do_not_count_twice_in_grand_total() -> None:
+    table = synthetic_grid(
+        [
+            ["项目", "收入"],
+            ["甲", "10"],
+            ["甲组小计", "10"],
+            ["乙", "20"],
+            ["B Subtotal", "20"],
+            ["Grand Total", "30"],
+        ]
+    )
+    checks = check_subtotals(table)
+    assert len(checks.relations) == 3
+    assert not checks.suspects(table)
+
+
+def test_excludes_ranks_and_weighted_rates_from_additive_measures() -> None:
+    scores = synthetic_grid([["Rank", "Round 1", "Round 2", "Total"], ["1", "60", "70", "130"]])
+    assert not check_subtotals(scores).suspects(scores)
+    rates = synthetic_grid(
+        [["项目", "利润率", "收入"], ["甲", "0.2", "2"], ["乙", "0.4", "4"], ["合计", "0.3", "6"]]
+    )
+    checks = check_subtotals(rates)
+    assert len(checks.relations) == 1
+    assert not checks.suspects(rates)
+
+
+def test_numeric_ocr_substitution_preserves_its_equations() -> None:
+    table = synthetic_grid(
+        [
+            ["项目", "一月", "二月", "Total"],
+            ["甲", "1O", "20", "30"],
+            ["乙", "30", "40", "70"],
+            ["合计", "40", "60", "100"],
+        ]
+    )
+    checks = check_subtotals(table)
+    assert len(checks.relations) == 6
+    assert checks.suspects(table) == [5]
+
+
+def test_identifier_like_text_alone_does_not_establish_a_numeric_relation() -> None:
+    table = synthetic_grid([["项目", "代号"], ["甲", "O01"], ["乙", "I02"], ["合计", "O03"]])
+    assert not check_subtotals(table).relations

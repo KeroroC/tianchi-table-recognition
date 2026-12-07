@@ -91,7 +91,8 @@ class AppConfig(BaseModel):
     clahe_clip_limit: float = Field(default=2.0, gt=0.0)
     clahe_tile_grid_size: int = Field(default=8, ge=2, le=32)
     table_region_margin_px: int = Field(default=12, ge=0, le=128)
-    enable_local_rerecognition: bool = False
+    # None verifies subtotal mismatches. True also enables answer-based Layer 4 triggers.
+    enable_local_rerecognition: bool | None = None
     local_rerecognition_max_attempts: int = Field(default=2, ge=1, le=5)
     local_rerecognition_margin_px: int = Field(default=8, ge=0, le=128)
     local_rerecognition_max_cells_per_round: int = Field(default=3, ge=1, le=10)
@@ -290,7 +291,7 @@ def load_config(
         "clahe_clip_limit": raw.get("clahe_clip_limit", 2.0),
         "clahe_tile_grid_size": raw.get("clahe_tile_grid_size", 8),
         "table_region_margin_px": raw.get("table_region_margin_px", 12),
-        "enable_local_rerecognition": bool(raw.get("enable_local_rerecognition", False)),
+        "enable_local_rerecognition": raw.get("enable_local_rerecognition"),
         "local_rerecognition_max_attempts": raw.get("local_rerecognition_max_attempts", 2),
         "local_rerecognition_margin_px": raw.get("local_rerecognition_margin_px", 8),
         "local_rerecognition_max_cells_per_round": raw.get(
@@ -342,7 +343,7 @@ def load_config(
         clahe_clip_limit=float(values["clahe_clip_limit"]),
         clahe_tile_grid_size=int(values["clahe_tile_grid_size"]),
         table_region_margin_px=int(values["table_region_margin_px"]),
-        enable_local_rerecognition=bool(values["enable_local_rerecognition"]),
+        enable_local_rerecognition=values["enable_local_rerecognition"],
         local_rerecognition_max_attempts=int(values["local_rerecognition_max_attempts"]),
         local_rerecognition_margin_px=int(values["local_rerecognition_margin_px"]),
         local_rerecognition_max_cells_per_round=int(

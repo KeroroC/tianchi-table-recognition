@@ -12,6 +12,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict
 
 from tianchi_table_recognition.gateway import BudgetExceededError, ComplianceError, ModelGateway
+from tianchi_table_recognition.locator import LocatedContext, TableLocator
 from tianchi_table_recognition.models import (
     AnswerFormat,
     ModelRole,
@@ -19,7 +20,9 @@ from tianchi_table_recognition.models import (
     Question,
     QuestionResult,
     SolverPath,
+    TableSubtotalOutcome,
 )
+from tianchi_table_recognition.subtotals import TableSubtotalReview
 
 _ZERO_WIDTH_CHARS = "\ufeff\u200b\u200c\u200d"
 _FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?```", re.DOTALL | re.IGNORECASE)
@@ -152,6 +155,7 @@ class ValidationResult(BaseModel):
     errors: tuple[str, ...] = ()
     repaired: bool = False
     repair_attempts: int = 0
+    subtotal_checks: tuple[TableSubtotalOutcome, ...] = ()
 
 
 def _reject_nonstandard_json_constant(token: str) -> Any:
@@ -828,21 +832,44 @@ class AnswerValidator:
             repair_attempts=attempts,
         )
 
+    @staticmethod
+    def review_subtotals(located: LocatedContext) -> dict[tuple[int, str], TableSubtotalReview]:
+        reviews = {}
+        for item in located.tables:
+            review = TableSubtotalReview.start(item.table, continuation=item.is_continuation)
+            if review is not None:
+                reviews[item.page_index, item.table.table_id] = review
+        return reviews
+
     def validate(
         self,
         question: Question,
         raw_answer: str,
         *,
-        artifact: PageArtifact | Sequence[PageArtifact] | None = None,
+        artifact: LocatedContext | PageArtifact | Sequence[PageArtifact] | None = None,
     ) -> ValidationResult:
         """Validate and normalize a candidate answer according to question.answer_format."""
+        pages = artifact.pages if isinstance(artifact, LocatedContext) else artifact
         if question.answer_format in (AnswerFormat.JSON, AnswerFormat.JSON_ARRAY):
-            return self._validate_json(question, raw_answer)
-        if question.answer_format == AnswerFormat.NUMBER:
-            return _validate_number(question, raw_answer)
-        if question.answer_format == AnswerFormat.STRING:
-            return _validate_string(raw_answer, artifact=artifact)
-        raise NotImplementedError(f"Unsupported answer_format={question.answer_format}")
+            result = self._validate_json(question, raw_answer)
+        elif question.answer_format == AnswerFormat.NUMBER:
+            result = _validate_number(question, raw_answer)
+        elif question.answer_format == AnswerFormat.STRING:
+            result = _validate_string(raw_answer, artifact=pages)
+        else:
+            raise NotImplementedError(f"Unsupported answer_format={question.answer_format}")
+        if pages is None:
+            return result
+        if isinstance(artifact, LocatedContext):
+            located = artifact
+        else:
+            located = TableLocator().locate(
+                question, [pages] if isinstance(pages, PageArtifact) else pages
+            )
+        checks = tuple(
+            review.outcome(page) for (page, _), review in self.review_subtotals(located).items()
+        )
+        return result.model_copy(update={"subtotal_checks": checks})
 
 
 def validate_and_build_result(
@@ -850,7 +877,7 @@ def validate_and_build_result(
     validator: AnswerValidator,
     question: Question,
     raw_answer: str,
-    artifact: PageArtifact | Sequence[PageArtifact] | None,
+    artifact: LocatedContext | PageArtifact | Sequence[PageArtifact] | None,
     solver_path: SolverPath,
     fallback_no_python: bool = False,
     python_retry_count: int = 0,
@@ -866,12 +893,11 @@ def validate_and_build_result(
         answer_format=question.answer_format,
         status="ok" if is_valid else "failed",
         answer=validation.answer if is_valid else None,
-        error=None
-        if is_valid
-        else ("; ".join(validation.errors) or "Answer validation failed"),
+        error=None if is_valid else ("; ".join(validation.errors) or "Answer validation failed"),
         raw_answer=raw_answer,
         validation_errors=() if is_valid else validation.errors,
         json_repaired=validation.repaired,
+        subtotal_checks=validation.subtotal_checks,
         solver_path=solver_path,
         fallback_no_python=fallback_no_python,
         python_retry_count=python_retry_count,

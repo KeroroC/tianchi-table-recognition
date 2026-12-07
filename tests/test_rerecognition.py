@@ -824,3 +824,57 @@ def test_one_axis_failure_checks_unread_cells_within_round_budget(tmp_path: Path
     assert result.answer == "5"
     assert len(requests) == 4
     assert result.subtotal_checks[0].final_passed
+
+
+def test_failed_solve_on_repaired_table_cannot_submit_the_old_answer(tmp_path: Path) -> None:
+    table = synthetic_grid(
+        [
+            ["项目", "一月", "二月", "合计"],
+            ["甲", "19", "20", "30"],
+            ["乙", "30", "40", "70"],
+            ["合计", "40", "60", "100"],
+        ]
+    )
+    artifact = _revenue_artifact(revenue_text="0", revenue_uncertain=False).model_copy(
+        update={"tables": [table]}
+    )
+    transport, _ = _grid_aware_handler(
+        vision_texts=['{"text":"10"}'],
+        answer_when_seen={'"text": "19"': "19"},
+    )
+    result = _router(_make_gateway(tmp_path, transport), max_attempts=1).solve(
+        _revenue_question(), artifact, preserved_pages=[_make_page(tmp_path)]
+    )
+    assert result.subtotal_checks[0].final_passed
+    assert result.status == "failed"
+    assert result.answer is None
+
+
+def test_subtotal_and_uncertain_answer_cell_share_the_round_budget(tmp_path: Path) -> None:
+    table = synthetic_grid(
+        [
+            ["项目", "一月", "二月", "合计", "备注"],
+            ["营业收入", "19", "20", "30", "未核对"],
+            ["乙", "30", "40", "70", "稳定"],
+            ["合计", "40", "60", "100", "正常"],
+        ]
+    )
+    table.cells[9] = table.cells[9].model_copy(update={"uncertain": True})
+    artifact = _revenue_artifact(revenue_text="0", revenue_uncertain=False).model_copy(
+        update={"tables": [table]}
+    )
+    question = _revenue_question(answer_format=AnswerFormat.STRING).model_copy(
+        update={"question": "营业收入的备注是什么？"}
+    )
+    transport, requests = _grid_aware_handler(
+        vision_texts=['{"text":"10"}', '{"text":"已核对"}'],
+        answer_when_seen={'"text": "已核对"': "已核对", '"text": "未核对"': "未核对"},
+    )
+    result = _router(
+        _make_gateway(tmp_path, transport), max_attempts=1, max_cells_per_round=2
+    ).solve(question, artifact, preserved_pages=[_make_page(tmp_path)])
+    assert result.answer == "已核对"
+    assert result.subtotal_checks[0].final_passed
+    assert len(requests) == 2
+    assert "Row: 1\nCol: 1\n" in requests[0].user_prompt
+    assert "Row: 1\nCol: 4\n" in requests[1].user_prompt

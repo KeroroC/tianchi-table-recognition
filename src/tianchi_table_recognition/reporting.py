@@ -267,27 +267,30 @@ def _parse_subtotal_check(raw: Any) -> SubtotalCheckMetrics:
 
 
 def _summarize_subtotals(results: Sequence[QuestionResult]) -> SubtotalCheckMetrics:
-    # Questions share Stage 1 tables. Count a repair once, even after a resumed Run.
+    # Count a table once. Every question-local view must balance for a table to pass.
     checked: set[tuple[str, int, str]] = set()
-    initial_passes: set[tuple[str, int, str]] = set()
-    final_passes: set[tuple[str, int, str]] = set()
+    initial_failures: set[tuple[str, int, str]] = set()
+    final_failures: set[tuple[str, int, str]] = set()
     for result in results:
         for check in result.subtotal_checks:
             key = (result.document_key, check.page_index, check.table_id)
             checked.add(key)
-            if check.initial_passed:
-                initial_passes.add(key)
-            if check.final_passed:
-                final_passes.add(key)
+            if not check.initial_passed:
+                initial_failures.add(key)
+            if not check.final_passed:
+                final_failures.add(key)
+    total = len(checked)
+    initial_passed = total - len(initial_failures)
+    final_passed = total - len(final_failures)
     return SubtotalCheckMetrics(
         enabled=True,
-        checked_count=len(checked),
-        initial_passed_count=len(initial_passes),
-        initial_pass_rate=_safe_rate(len(initial_passes), len(checked)),
-        repaired_count=len(final_passes - initial_passes),
-        passed_count=len(final_passes),
-        failed_count=len(checked - final_passes),
-        pass_rate=_safe_rate(len(final_passes), len(checked)),
+        checked_count=total,
+        initial_passed_count=initial_passed,
+        initial_pass_rate=_safe_rate(initial_passed, total),
+        repaired_count=len(initial_failures - final_failures),
+        passed_count=final_passed,
+        failed_count=len(final_failures),
+        pass_rate=_safe_rate(final_passed, total),
     )
 
 
