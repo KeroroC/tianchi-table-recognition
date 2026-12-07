@@ -242,17 +242,17 @@ def main(
                 return EXIT_INTERRUPTED
             if summary.status == RunStatus.STAGE1_COMPLETED:
                 print(
-                    f"Run {summary.run_id} Stage 1 completed: "
-                    f"cached for {summary.total_questions} questions, "
-                    f"{summary.failed_count} doc errors, "
+                    f"Run {summary.run_id} Stage 1 documents: "
+                    f"{summary.cached_document_count} cached, "
+                    f"{summary.failed_count} failed, "
                     f"calls={summary.calls_used}, cost={summary.cost_cny_used:.6f} CNY."
                 )
-                return EXIT_OK
+                return EXIT_ERROR if summary.failed_count else EXIT_OK
 
             print(
                 f"Run {summary.run_id} finished: "
                 f"{summary.succeeded_count}/{summary.total_questions} ok, "
-                f"{summary.warnings_count} warnings."
+                f"{summary.failed_count} failed, {summary.warnings_count} warnings."
             )
             if summary.submission_result is not None:
                 print(
@@ -260,6 +260,8 @@ def main(
                     f"{summary.submission_result.total_template_count}) to "
                     f"{summary.submission_result.output_path}"
                 )
+            if summary.stage == RunStage.STAGE2 and args.no_export and summary.failed_count:
+                return EXIT_ERROR
             return EXIT_OK
 
         if args.command == "export":

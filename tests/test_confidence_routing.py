@@ -32,6 +32,7 @@ def run_question(
     uncertain: bool = False,
     flags: Sequence[str] = (),
     run_id: str = "test",
+    expected_exit: int = EXIT_OK,
 ) -> tuple[RunStore, FakeModelTransport]:
     filename = "private-source.png"
     create_synthetic_image(directory / filename)
@@ -68,7 +69,7 @@ def run_question(
             ],
             transport=transport,
         )
-        == EXIT_OK
+        == expected_exit
     )
     transport.assert_no_filename_leak([filename])
     return RunStore(work / "runs" / run_id), transport
@@ -220,6 +221,7 @@ def test_missing_extraction_records_low_confidence_without_voting(tmp_path: Path
         tmp_path,
         [],
         flags=["--stage", "stage2", "--verification-mode", "sample"],
+        expected_exit=EXIT_ERROR,
     )
     result = store.load_results()["q"]
     assert result.status == "failed"

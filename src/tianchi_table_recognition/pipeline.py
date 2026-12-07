@@ -76,6 +76,7 @@ class RunSummary(BaseModel):
     total_questions: int
     succeeded_count: int
     failed_count: int
+    cached_document_count: int = 0
     skipped_count: int = 0
     pending_count: int = 0
     warnings_count: int
@@ -251,6 +252,7 @@ def _build_summary(
     budget_error: BudgetExceededError | None,
     submission_result: SubmissionExportResult | None = None,
     report_paths: HealthReportPaths | None = None,
+    cached_document_count: int,
 ) -> RunSummary:
     return RunSummary(
         run_id=run_id,
@@ -260,6 +262,7 @@ def _build_summary(
         total_questions=total_questions,
         succeeded_count=succeeded_count,
         failed_count=failed_count,
+        cached_document_count=cached_document_count,
         skipped_count=skipped_count,
         pending_count=pending_count,
         warnings_count=warnings_count,
@@ -598,6 +601,7 @@ def run_pipeline(
             total_questions=len(loaded.questions),
             succeeded_count=finalized.succeeded_count,
             failed_count=finalized.failed_count,
+            cached_document_count=len(extractions_by_doc),
             skipped_count=skipped_count,
             pending_count=finalized.pending_count,
             warnings_count=len(loaded.warnings),
@@ -624,6 +628,7 @@ def run_pipeline(
             total_questions=len(loaded.questions),
             succeeded_count=0,
             failed_count=len(stage1_errors),
+            cached_document_count=len(extractions_by_doc),
             skipped_count=0,
             pending_count=len(loaded.questions),
             warnings_count=len(loaded.warnings),
@@ -722,6 +727,7 @@ def run_pipeline(
         total_questions=len(loaded.questions),
         succeeded_count=finalized.succeeded_count,
         failed_count=finalized.failed_count,
+        cached_document_count=len(extractions_by_doc),
         skipped_count=skipped_count,
         pending_count=finalized.pending_count,
         warnings_count=len(loaded.warnings),

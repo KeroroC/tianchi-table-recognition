@@ -1443,6 +1443,57 @@ def test_e2e_cli_staged_stage1_then_stage2_with_long_scanned_pdf(tmp_path: Path)
         wb.close()
 
 
+@pytest.mark.parametrize("bad_documents", [2, 1, 0])
+def test_staged_cli_reports_document_and_question_failures(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bad_documents: int,
+) -> None:
+    dataset, filenames = _build_synthetic_dataset(tmp_path)
+    work = tmp_path / "work"
+    args = [
+        "run", "--dataset-dir", str(dataset), "--documents-dir", "docs", "--work-dir", str(work),
+    ]
+    transport = _make_fake_transport()
+    for index, name in enumerate(filenames[:bad_documents]):
+        # Keep distinct document hashes when both documents are unreadable.
+        (dataset / "docs" / name).write_bytes(f"broken PNG {index}".encode())
+
+    expected_code = EXIT_ERROR if bad_documents else EXIT_OK
+    assert main([*args, "--stage", "stage1", "--run-id", "cache"], transport=transport) == (
+        expected_code
+    )
+    stage1_out = capsys.readouterr().out
+    assert f"Stage 1 documents: {2 - bad_documents} cached, {bad_documents} failed" in stage1_out
+    meta = json.loads((work / "runs" / "cache" / "run_meta.json").read_text())
+    assert len(meta.get("stage1_errors", {})) == bad_documents
+
+    # Restore valid, uncached inputs so Stage 2 exercises cache misses.
+    for name in filenames[:bad_documents]:
+        create_synthetic_image(dataset / "docs" / name, label=name[:8])
+    code = main(
+        [*args, "--stage", "stage2", "--run-id", "answers", "--no-export"], transport=transport,
+    )
+    assert code == expected_code
+    failed = bad_documents * 2
+    assert f"{4 - failed}/4 ok, {failed} failed" in capsys.readouterr().out
+    run_dir = work / "runs" / "answers"
+    assert (run_dir / "checkpoints.jsonl").is_file()
+    report = json.loads((run_dir / "health_report.json").read_text())
+    assert (report["completed_count"], report["failed_count"]) == (4 - failed, failed)
+
+
+def test_cli_stage1_interruption_returns_130(tmp_path: Path) -> None:
+    dataset, _ = _build_synthetic_dataset(tmp_path)
+
+    def interrupt(request: TransportRequest) -> TransportResponse:
+        raise KeyboardInterrupt
+
+    rc = main([
+        "run", "--stage", "stage1", "--dataset-dir", str(dataset), "--documents-dir", "docs",
+        "--work-dir", str(tmp_path / "work"), "--max-concurrency", "1",
+    ], transport=FakeModelTransport(handler=interrupt))
+    assert rc == 130
+
+
 def test_e2e_cli_stage2_without_cache_fails_without_vision_calls(tmp_path: Path) -> None:
     dataset_dir, _ = _build_synthetic_dataset(tmp_path)
     work_dir = tmp_path / "work"
