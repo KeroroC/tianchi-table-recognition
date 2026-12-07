@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -45,12 +46,7 @@ from tianchi_table_recognition.reporting import (
     write_health_reports,
 )
 from tianchi_table_recognition.rerecognition import LocalRerecognizer
-from tianchi_table_recognition.run_store import (
-    RESULTS_ADAPTER,
-    RunResumeError,
-    RunStore,
-    is_question_completed,
-)
+from tianchi_table_recognition.run_store import RunResumeError, RunStore, is_question_completed
 from tianchi_table_recognition.stage1 import (
     DocumentExtractionResult,
     PageArtifactCache,
@@ -60,6 +56,8 @@ from tianchi_table_recognition.stage1 import (
 from tianchi_table_recognition.stage2 import Stage2Router
 from tianchi_table_recognition.submission import SubmissionExportResult, export_submission
 from tianchi_table_recognition.validator import AnswerValidator
+
+logger = logging.getLogger(__name__)
 
 
 class RunSummary(BaseModel):
@@ -233,28 +231,6 @@ def _run_bounded[ItemT, ResultT](
     return budget_error, interrupted
 
 
-def _record_failed_question(
-    *,
-    question: Question,
-    error: str,
-    reason: str,
-    mode: VerificationMode,
-    results_by_id: dict[str, QuestionResult],
-    store: RunStore,
-) -> None:
-    failed_res = QuestionResult(
-        question_id=question.id,
-        document_key=question.document_key,
-        question_type=question.question_type,
-        answer_format=question.answer_format,
-        status="failed",
-        error=error,
-        confidence=ConfidenceDecision(level=ConfidenceLevel.LOW, reasons=(reason,), mode=mode),
-    )
-    results_by_id[question.id] = failed_res
-    store.record_result(failed_res)
-
-
 def _build_summary(
     *,
     run_id: str,
@@ -403,6 +379,7 @@ def run_pipeline(
         config.questions_path,
         config.documents_dir_path,
         selected_ids=selected_ids,
+        checkpoint_ids=results_by_id.keys(),
     )
 
     if stage != RunStage.STAGE1 and config.verification_mode == VerificationMode.CROSS_MODEL:
@@ -411,6 +388,23 @@ def run_pipeline(
     if not resume:
         run_dir.mkdir(parents=True, exist_ok=True)
         store.reset_for_fresh_run()
+
+    invalidated: dict[str, str] = {}
+    for qid, res in results_by_id.items():
+        if res.input_fingerprint is None:
+            invalidated[qid] = "missing input fingerprint"
+        elif res.input_fingerprint != loaded.input_fingerprints.get(qid):
+            invalidated[qid] = "input changed or unavailable"
+    if invalidated:
+        store.invalidate_results(list(invalidated))
+        for qid in invalidated:
+            del results_by_id[qid]
+        store.flush_results(results_by_id)
+        logger.warning(
+            "Resume discarded checkpoints with changed or unverifiable inputs (count=%d). "
+            "See invalidated_checkpoints in run_meta.json for IDs and reasons.",
+            len(invalidated),
+        )
 
     if stage == RunStage.STAGE1:
         pending_questions = list(loaded.questions)
@@ -434,6 +428,7 @@ def run_pipeline(
         "selected_ids": list(selected_ids) if selected_ids else None,
         "question_count": len(loaded.questions),
         "resumed_skipped_count": skipped_count,
+        "invalidated_checkpoints": invalidated,
         "calls_used": prior_calls_used,
         "cost_cny_used": prior_cost_cny_used,
         "budget": {
@@ -452,6 +447,13 @@ def run_pipeline(
             for key, ref in loaded.documents.items()
         },
     }
+    if not store.ledger_path.is_file() and (prior_calls_used or prior_cost_cny_used):
+        run_meta["usage_before_ledger"] = {
+            "calls_used": prior_calls_used,
+            "cost_cny_used": prior_cost_cny_used,
+        }
+    elif existing_meta and "usage_before_ledger" in existing_meta:
+        run_meta["usage_before_ledger"] = existing_meta["usage_before_ledger"]
     store.save_meta(run_meta)
 
     gateway = ModelGateway(
@@ -620,16 +622,33 @@ def run_pipeline(
             report_paths=report_paths,
         )
 
+    def _record_result(question: Question, res: QuestionResult) -> None:
+        fingerprint = loaded.input_fingerprints[question.id]
+        result = res.model_copy(update={"input_fingerprint": fingerprint})
+        store.record_result(result)
+        results_by_id[question.id] = result
+
+    def _record_failure(question: Question, reason: str, error: str) -> None:
+        result = QuestionResult(
+            question_id=question.id,
+            document_key=question.document_key,
+            question_type=question.question_type,
+            answer_format=question.answer_format,
+            status="failed",
+            error=error,
+            confidence=ConfidenceDecision(
+                level=ConfidenceLevel.LOW, reasons=(reason,), mode=config.verification_mode
+            ),
+        )
+        _record_result(question, result)
+
     stage2_candidates: list[Question] = []
     for question in pending_questions:
         if question.document_key not in extractions_by_doc:
-            _record_failed_question(
+            _record_failure(
                 question=question,
                 reason="missing_stage1_evidence",
-                mode=config.verification_mode,
                 error=stage1_errors.get(question.document_key, "Stage 1 extraction missing"),
-                results_by_id=results_by_id,
-                store=store,
             )
         else:
             stage2_candidates.append(question)
@@ -642,26 +661,15 @@ def run_pipeline(
             preserved_pages=extraction.preserved_pages,
         )
 
-    def _on_stage2_ok(question: Question, res: QuestionResult) -> None:
-        results_by_id[question.id] = res
-        store.record_result(res)
-
     def _on_stage2_err(question: Question, exc: Exception) -> None:
-        _record_failed_question(
-            question=question,
-            reason="stage2_error",
-            mode=config.verification_mode,
-            error=str(exc),
-            results_by_id=results_by_id,
-            store=store,
-        )
+        _record_failure(question, "stage2_error", str(exc))
 
     budget_error, interrupted = _run_bounded(
         stage2_candidates,
         _solve_one,
         max_concurrency=config.max_concurrency,
         stop_predicate=lambda: gateway.is_budget_exceeded,
-        on_result=_on_stage2_ok,
+        on_result=_record_result,
         on_error=_on_stage2_err,
     )
     if budget_error is None:
@@ -720,12 +728,12 @@ def export_existing_run(
     allow_partial: bool = False,
     output_path: Path | None = None,
 ) -> SubmissionExportResult:
-    """Export a Submission workbook from an already-persisted Run's results.json."""
-    results_path = config.work_dir / "runs" / run_id / "results.json"
-    if not results_path.is_file():
-        raise FileNotFoundError(f"Run results not found: {results_path}")
+    """Export a Submission from a Run's consolidated results and subsequent checkpoints."""
+    store = RunStore(config.work_dir / "runs" / run_id)
+    if not store.results_path.is_file():
+        raise FileNotFoundError(f"Run results not found: {store.results_path}")
 
-    results_by_id = RESULTS_ADAPTER.validate_json(results_path.read_text(encoding="utf-8"))
+    results_by_id = store.load_results()
     return _export_run_submission(
         config,
         run_id=run_id,

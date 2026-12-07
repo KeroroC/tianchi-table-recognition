@@ -9,12 +9,19 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from tianchi_table_recognition.io_utils import atomic_write_text
 from tianchi_table_recognition.models import QuestionResult
 
 RESULTS_ADAPTER = TypeAdapter(dict[str, QuestionResult])
+
+
+class _InvalidatedCheckpoints(BaseModel):
+    invalidated_ids: list[str]
+
+
+_CHECKPOINT_ADAPTER = TypeAdapter(QuestionResult | _InvalidatedCheckpoints)
 
 
 class RunResumeError(ValueError):
@@ -132,8 +139,11 @@ class RunStore:
         with self._lock:
             if self.ledger_path.is_file():
                 entries = self._read_ledger_entries_unlocked()
-                calls = len(entries)
-                cost_cny = sum(float(entry.get("estimated_cost_cny") or 0.0) for entry in entries)
+                baseline = (meta or {}).get("usage_before_ledger") or {}
+                calls = int(baseline.get("calls_used", 0)) + len(entries)
+                cost_cny = float(baseline.get("cost_cny_used", 0.0)) + sum(
+                    float(entry.get("estimated_cost_cny") or 0.0) for entry in entries
+                )
                 return calls, round(cost_cny, 8)
             if meta is not None:
                 return int(meta.get("calls_used") or 0), round(
@@ -141,15 +151,27 @@ class RunStore:
                 )
             return 0, 0.0
 
-    def record_result(self, result: QuestionResult) -> None:
-        """Atomically append and fsync a single QuestionResult checkpoint line."""
-        line = result.model_dump_json() + "\n"
+    def _append_checkpoint(self, record: QuestionResult | _InvalidatedCheckpoints) -> None:
+        line = record.model_dump_json().encode() + b"\n"
         with self._lock:
             self._run_dir.mkdir(parents=True, exist_ok=True)
-            with self.checkpoints_path.open("a", encoding="utf-8") as fh:
+            with self.checkpoints_path.open("a+b") as fh:
+                if fh.tell():
+                    fh.seek(-1, os.SEEK_END)
+                    if fh.read(1) != b"\n":
+                        # Separate a truncated crash tail from the next valid record.
+                        line = b"\n" + line
                 fh.write(line)
                 fh.flush()
                 os.fsync(fh.fileno())
+
+    def record_result(self, result: QuestionResult) -> None:
+        """Append and fsync a single QuestionResult checkpoint line."""
+        self._append_checkpoint(result)
+
+    def invalidate_results(self, question_ids: list[str]) -> None:
+        """Retire stale results even if the Run stops before writing replacements."""
+        self._append_checkpoint(_InvalidatedCheckpoints(invalidated_ids=question_ids))
 
     def load_results(self) -> dict[str, QuestionResult]:
         """Reconstruct QuestionResult map from results.json overlaid with checkpoints.jsonl."""
@@ -160,16 +182,20 @@ class RunStore:
                     RESULTS_ADAPTER.validate_json(self.results_path.read_text(encoding="utf-8"))
                 )
             if self.checkpoints_path.is_file():
-                for raw_line in self.checkpoints_path.read_text(encoding="utf-8").splitlines():
+                for raw_line in self.checkpoints_path.read_bytes().splitlines():
                     stripped = raw_line.strip()
                     if not stripped:
                         continue
                     try:
-                        item = QuestionResult.model_validate_json(stripped)
+                        item = _CHECKPOINT_ADAPTER.validate_json(stripped)
                     except (ValidationError, ValueError):
                         # Ignore truncated trailing line caused by an abrupt process kill.
                         continue
-                    merged[item.question_id] = item
+                    if isinstance(item, _InvalidatedCheckpoints):
+                        for qid in item.invalidated_ids:
+                            merged.pop(qid, None)
+                    else:
+                        merged[item.question_id] = item
             return merged
 
     def flush_results(

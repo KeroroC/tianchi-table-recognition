@@ -108,7 +108,10 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--resume",
         action="store_true",
-        help="Resume an interrupted or budget-halted Run identified by --run-id",
+        help=(
+            "Resume --run-id, reusing successful answers whose question and source document "
+            "still match. Legacy checkpoints without input fingerprints are recomputed."
+        ),
     )
     run_parser.add_argument("--ids", type=str, default=None, help="Comma-separated question IDs")
     run_parser.add_argument("--run-id", type=str, default=None)

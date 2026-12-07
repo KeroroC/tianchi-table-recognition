@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
+from openpyxl import load_workbook
 
 from tests.fakes import FakeModelTransport
 from tests.fixtures_factory import (
@@ -274,6 +275,60 @@ def test_pipeline_resume_enforces_cumulative_run_budget(tmp_path: Path) -> None:
     assert transport.count_calls() == 6
 
 
+@pytest.mark.parametrize(
+    ("column", "value", "recomputed"),
+    [
+        ("question", "新版指标是多少？", ["001"]),
+        ("table_hint", None, ["001"]),
+        ("answer_format", "string", ["001"]),
+        ("question_type", "thinking", ["001"]),
+        ("question_type", " EXTRACT ", []),
+        ("document", "NEW", ["001", "003"]),
+    ],
+)
+def test_resume_recomputes_only_questions_with_changed_inputs(
+    tmp_path: Path, column: str, value: str | None, recomputed: list[str],
+) -> None:
+    _, cfg, docs = _build_resilience_dataset(tmp_path, num_questions=3)
+    cfg = cfg.model_copy(update={"max_concurrency": 1})
+    old = {"001": "11", "002": "22", "003": "33"}
+    first = FakeModelTransport(
+        role_responses={ModelRole.VISION_EXTRACT: _stage1_json()}, question_responses=old,
+    )
+    run_pipeline(cfg, first, run_id="base")
+
+    if column == "document":
+        create_synthetic_image(cfg.documents_dir_path / docs[0], label="NEW")
+    else:
+        wb = load_workbook(cfg.questions_path)
+        ws = wb.active
+        assert ws is not None
+        headers = [cell.value for cell in ws[1]]
+        ws.cell(2, headers.index(column) + 1).value = value
+        wb.save(cfg.questions_path)
+        wb.close()
+
+    response = "RESULT = 99" if value == "thinking" else "99"
+    resumed = FakeModelTransport(role_responses={
+        ModelRole.VISION_EXTRACT: _stage1_json(), ModelRole.TEXT_REASON: response,
+    })
+    summary = run_pipeline(cfg, resumed, run_id="base", resume=True)
+    assert summary.submission_result is not None
+    wb = load_workbook(summary.submission_result.output_path, read_only=True)
+    try:
+        assert wb.active is not None
+        assert list(wb.active.values)[1:] == [
+            (qid, "99" if qid in recomputed else answer) for qid, answer in old.items()
+        ]
+    finally:
+        wb.close()
+    assert summary.skipped_count == len(old) - len(recomputed)
+    assert [r.question_id for r in resumed.requests if r.model_role == ModelRole.TEXT_REASON] == (
+        recomputed
+    )
+    assert resumed.count_calls(ModelRole.VISION_EXTRACT) == int(column == "document")
+
+
 def test_pipeline_keyboard_interrupt_drains_inflight_and_resumes_cleanly(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -388,11 +443,13 @@ def test_pipeline_resumes_from_hard_crash_checkpoints_with_truncated_line(tmp_pa
     run_id = "crash_recovery_run"
     run_dir = cfg.work_dir / "runs" / run_id
     store = RunStore(run_dir)
+    loaded = load_dataset(cfg.questions_path, cfg.documents_dir_path)
     store.save_meta({"run_id": run_id, "status": "running", "selected_ids": None})
     store.record_result(
         QuestionResult(
             question_id="001",
-            document_key="doc_placeholder",
+            document_key=loaded.questions[0].document_key,
+            input_fingerprint=loaded.input_fingerprints["001"],
             question_type=QuestionType.EXTRACT,
             answer_format=AnswerFormat.NUMBER,
             status="ok",
@@ -402,8 +459,8 @@ def test_pipeline_resumes_from_hard_crash_checkpoints_with_truncated_line(tmp_pa
         )
     )
     # Simulate sudden SIGKILL mid-write on checkpoints.jsonl without results.json
-    with store.checkpoints_path.open("a", encoding="utf-8") as fh:
-        fh.write('{"question_id": "002", "status": "ok", "truncated')
+    with store.checkpoints_path.open("ab") as fh:
+        fh.write('{"question_id":"002","answer":"测'.encode()[:-1])
 
     transport = FakeModelTransport(
         role_responses={ModelRole.VISION_EXTRACT: _stage1_json()},
@@ -414,6 +471,8 @@ def test_pipeline_resumes_from_hard_crash_checkpoints_with_truncated_line(tmp_pa
     assert summary.status == RunStatus.COMPLETED
     assert summary.skipped_count == 1
     assert summary.succeeded_count == 3
+    # Recover the appended rows from the journal alone after the truncated record.
+    store.results_path.unlink()
     results = store.load_results()
     assert results["001"].answer == "101"
     assert results["002"].answer == "202"
@@ -422,6 +481,65 @@ def test_pipeline_resumes_from_hard_crash_checkpoints_with_truncated_line(tmp_pa
         r.question_id for r in transport.requests if r.model_role == ModelRole.TEXT_REASON
     ]
     assert called_qids == ["002", "003"]
+
+
+@pytest.mark.parametrize("ledger_present", [True, False])
+def test_resume_legacy_result_recomputes_once_and_keeps_usage(
+    tmp_path: Path, ledger_present: bool,
+) -> None:
+    _, cfg, _ = _build_resilience_dataset(tmp_path, num_questions=2)
+    first = FakeModelTransport(
+        role_responses={ModelRole.VISION_EXTRACT: _stage1_json()},
+        question_responses={"001": "11", "002": "22"},
+    )
+    initial = run_pipeline(cfg, first, run_id="legacy")
+    store = RunStore(initial.run_dir)
+    # Legacy consolidated results predate fingerprints. Keep 002 as a modern checkpoint.
+    snapshot = json.loads(store.results_path.read_text())
+    snapshot["001"].pop("input_fingerprint")
+    store.results_path.write_text(json.dumps(snapshot))
+    store.checkpoints_path.unlink()
+    if not ledger_present:
+        store.ledger_path.unlink()
+
+    resumed = FakeModelTransport(question_responses={"001": "99"})
+    capped = cfg.model_copy(update={"max_calls": initial.calls_used})
+    halted = run_pipeline(capped, resumed, run_id="legacy", resume=True)
+    assert halted.status == RunStatus.BUDGET_EXCEEDED
+    assert (halted.succeeded_count, halted.pending_count) == (1, 1)
+    assert resumed.count_calls() == 0
+    assert set(store.load_results()) == {"002"}
+    assert set(json.loads(store.results_path.read_text())) == {"002"}
+    assert (store.load_meta() or {})["invalidated_checkpoints"] == {
+        "001": "missing input fingerprint"
+    }
+
+    recalc = run_pipeline(cfg, resumed, run_id="legacy", resume=True)
+    assert recalc.calls_used == initial.calls_used + 1
+    assert recalc.cost_cny_used > initial.cost_cny_used
+    assert recalc.skipped_count == 1
+    assert store.load_results()["001"].answer == "99"
+    repeat = run_pipeline(cfg, resumed, run_id="legacy", resume=True)
+    assert repeat.skipped_count == 2
+    assert (repeat.calls_used, repeat.cost_cny_used) == (recalc.calls_used, recalc.cost_cny_used)
+    assert resumed.count_calls() == 1
+
+
+def test_resume_subset_drops_stale_answers_outside_selection(tmp_path: Path) -> None:
+    _, cfg, docs = _build_resilience_dataset(tmp_path, num_questions=3)
+    transport = FakeModelTransport(
+        role_responses={ModelRole.VISION_EXTRACT: _stage1_json()},
+        question_responses={"001": "11", "002": "22", "003": "33"},
+    )
+    initial = run_pipeline(cfg, transport, run_id="subset")
+    create_synthetic_image(cfg.documents_dir_path / docs[1], label="NEW")
+    resumed = run_pipeline(
+        cfg, transport, run_id="subset", selected_ids=["001"], resume=True, allow_partial=True,
+    )
+    assert resumed.calls_used == initial.calls_used
+    assert resumed.submission_result is not None
+    assert resumed.submission_result.missing_ids == ["002"]
+    assert set(RunStore(resumed.run_dir).load_results()) == {"001", "003"}
 
 
 def test_pipeline_resume_retries_failed_questions_while_skipping_succeeded(

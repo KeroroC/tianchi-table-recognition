@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections.abc import Callable, Sequence
 from enum import StrEnum
@@ -92,6 +94,13 @@ class Question(BaseModel):
     question: str
     table_hint: str | None = None
     answer_format: AnswerFormat
+
+    def input_fingerprint(self, document_hash: str) -> str:
+        """Identify the normalized question and the full content hash of its evidence."""
+        fields = self.model_dump(mode="json", exclude={"id", "document_key"})
+        fields["document_hash"] = document_hash
+        data = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
 class NormalizationWarning(BaseModel):
@@ -441,6 +450,7 @@ class QuestionResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     question_id: str
+    input_fingerprint: str | None = None
     document_key: str
     question_type: QuestionType
     answer_format: AnswerFormat

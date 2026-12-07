@@ -6,7 +6,7 @@ import hashlib
 import logging
 import mimetypes
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -66,6 +66,7 @@ class LoadedDataset(BaseModel):
     questions: list[Question]
     documents: dict[str, SourceDocumentRef]
     warnings: list[NormalizationWarning]
+    input_fingerprints: dict[str, str]
 
 
 def _cell_str(value: object) -> str:
@@ -178,12 +179,44 @@ def _register_source_document(
     return ref
 
 
+def _load_question_row(
+    qid: str,
+    row_num: int,
+    row: Sequence[object],
+    columns: dict[str, int],
+    documents_dir: Path,
+    path_cache: dict[Path, SourceDocumentRef],
+) -> tuple[Question, SourceDocumentRef, NormalizationWarning | None]:
+    file_name = _cell_str(row[columns["file_name"]])
+    if not file_name:
+        raise DatasetSchemaError(f"Empty file_name for question id={qid!r}")
+    text = _cell_str(row[columns["question"]])
+    if not text:
+        raise DatasetSchemaError(f"Empty question text for id={qid!r} at row {row_num}")
+    answer_format = _parse_answer_format(_cell_str(row[columns["answer_format"]]), row_num)
+    question_type, warning = _normalize_question_type(
+        qid, _cell_str(row[columns["question_type"]]), text, answer_format
+    )
+    doc_ref = _register_source_document(documents_dir, file_name, path_cache)
+    question = Question(
+        id=qid,
+        document_key=doc_ref.document_key,
+        question_type=question_type,
+        question=text,
+        table_hint=_cell_str(row[columns["table_hint"]]) or None,
+        answer_format=answer_format,
+    )
+    return question, doc_ref, warning
+
+
 def load_dataset(
     questions_path: Path,
     documents_dir: Path,
     selected_ids: Sequence[str] | None = None,
+    *,
+    checkpoint_ids: Collection[str] = (),
 ) -> LoadedDataset:
-    """Load competition Questions and build an anonymized DocumentKey registry."""
+    """Load selected Questions and fingerprint their inputs plus any prior checkpoint IDs."""
     if not questions_path.is_file():
         raise DatasetSchemaError(f"Questions spreadsheet not found: {questions_path}")
 
@@ -211,6 +244,7 @@ def load_dataset(
         documents: dict[str, SourceDocumentRef] = {}
         path_cache: dict[Path, SourceDocumentRef] = {}
         warnings: list[NormalizationWarning] = []
+        input_fingerprints: dict[str, str] = {}
         seen_ids: set[str] = set()
 
         for row_num, raw_row in enumerate(rows_iter, start=2):
@@ -224,44 +258,25 @@ def load_dataset(
                 raise DatasetSchemaError(f"Duplicate question id {qid!r} at row {row_num}")
             seen_ids.add(qid)
 
-            if selected_set is not None and qid not in selected_set:
+            selected = selected_set is None or qid in selected_set
+            if not selected and qid not in checkpoint_ids:
                 continue
 
-            file_name = _cell_str(raw_row[col_index["file_name"]])
-            if not file_name:
-                raise DatasetSchemaError(
-                    f"Empty file_name for question id={qid!r} at row {row_num}"
+            try:
+                question, doc_ref, warning = _load_question_row(
+                    qid, row_num, raw_row, col_index, documents_dir, path_cache
                 )
-
-            question_text = _cell_str(raw_row[col_index["question"]])
-            if not question_text:
-                raise DatasetSchemaError(f"Empty question text for id={qid!r} at row {row_num}")
-
-            raw_qtype = _cell_str(raw_row[col_index["question_type"]])
-            raw_hint = _cell_str(raw_row[col_index["table_hint"]])
-            table_hint = raw_hint if raw_hint else None
-            answer_format = _parse_answer_format(
-                _cell_str(raw_row[col_index["answer_format"]]), row_num
-            )
-            question_type, warning = _normalize_question_type(
-                qid, raw_qtype, question_text, answer_format
-            )
-            if warning is not None:
-                warnings.append(warning)
-
-            doc_ref = _register_source_document(documents_dir, file_name, path_cache)
-            documents[doc_ref.document_key] = doc_ref
-
-            questions.append(
-                Question(
-                    id=qid,
-                    document_key=doc_ref.document_key,
-                    question_type=question_type,
-                    question=question_text,
-                    table_hint=table_hint,
-                    answer_format=answer_format,
-                )
-            )
+            except (DatasetSchemaError, OSError):
+                if selected:
+                    raise
+                # An unreadable input outside --ids cannot validate an older answer.
+                continue
+            input_fingerprints[qid] = question.input_fingerprint(doc_ref.document_hash)
+            if selected:
+                documents[doc_ref.document_key] = doc_ref
+                questions.append(question)
+                if warning is not None:
+                    warnings.append(warning)
 
         if selected_set is not None:
             found_ids = {q.id for q in questions}
@@ -271,7 +286,12 @@ def load_dataset(
                     f"Requested --ids not found in questions sheet: {missing_selected}"
                 )
 
-        return LoadedDataset(questions=questions, documents=documents, warnings=warnings)
+        return LoadedDataset(
+            questions=questions,
+            documents=documents,
+            warnings=warnings,
+            input_fingerprints=input_fingerprints,
+        )
     finally:
         wb.close()
 
