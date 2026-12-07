@@ -50,6 +50,7 @@ class SolverPath(StrEnum):
     """Stage 2 execution path recorded on QuestionResult."""
 
     EXTRACT = "extract"
+    CONFIDENCE_VOTE = "confidence_vote"
     THINKING_PYTHON = "thinking_python"
     FALLBACK_NO_PYTHON = "fallback_no_python"
     STRUCTURE_DETERMINISTIC = "structure_deterministic"
@@ -395,6 +396,39 @@ class TableSubtotalOutcome(BaseModel):
     final_passed: bool
 
 
+class VerificationMode(StrEnum):
+    OFF = "off"
+    SAMPLE = "sample"
+    CROSS_MODEL = "cross-model"
+
+
+class VoteFallback(StrEnum):
+    PRIMARY = "primary"
+    VERIFIER = "verifier"
+
+
+class ConfidenceLevel(StrEnum):
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
+class ConfidenceDecision(BaseModel):
+    """Evidence used to route the primary answer, retained in the question checkpoint."""
+
+    model_config = ConfigDict(frozen=True)
+
+    level: ConfidenceLevel
+    reasons: tuple[str, ...]
+    uncertain_cell_ratio: float | None = None
+    mode: VerificationMode = VerificationMode.OFF
+    additional_samples: int = 0
+    majority: bool | None = None
+    selected_sample: int = 0
+    warning: Literal["low_self_consistency"] | None = None
+    budget_stop: str | None = None
+
+
 class QuestionResult(BaseModel):
     """Per-Question execution outcome within a Run."""
 
@@ -419,3 +453,4 @@ class QuestionResult(BaseModel):
     local_rerecognition_corrected: bool = False
     local_rerecognition_skip_reason: str | None = None
     subtotal_checks: tuple[TableSubtotalOutcome, ...] = ()
+    confidence: ConfidenceDecision | None = None

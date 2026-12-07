@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from dataclasses import dataclass, replace
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -163,11 +163,19 @@ def _reject_nonstandard_json_constant(token: str) -> Any:
 
 
 def _strict_json_loads(text: str) -> Any:
-    return json.loads(text, parse_constant=_reject_nonstandard_json_constant)
+    return json.loads(text, parse_float=Decimal, parse_constant=_reject_nonstandard_json_constant)
 
 
 def _dump_compact_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    # Preserve exact JSON numbers while compacting whitespace and decoding string escapes.
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ",".join(_dump_compact_json(item) for item in value) + "]"
+    if isinstance(value, dict):
+        fields = (f"{_dump_compact_json(k)}:{_dump_compact_json(v)}" for k, v in value.items())
+        return "{" + ",".join(fields) + "}"
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
 def _extract_outermost_json_spans(text: str) -> list[str]:
@@ -489,7 +497,9 @@ def _format_decimal_number(
         value = Decimal(0)
     if precision is not None:
         quant = Decimal(10) ** -precision
-        value = value.quantize(quant, rounding=ROUND_HALF_UP)
+        with localcontext() as ctx:
+            ctx.prec = max(ctx.prec, value.adjusted() + precision + 2)
+            value = value.quantize(quant, rounding=ROUND_HALF_UP)
         if value == 0:
             value = Decimal(0)
         rendered = f"{value:f}"
@@ -562,11 +572,21 @@ def _parse_number_components(
     )
 
 
-def _validate_number(question: Question, raw_answer: str) -> ValidationResult:
+def _clean_number(raw_answer: str) -> str:
     cleaned = _strip_explanatory_prefix_and_fences(raw_answer)
     cleaned = cleaned.translate(_FULLWIDTH_NUM_MAP)
     if cleaned.endswith("。"):
         cleaned = cleaned[:-1].strip()
+    return cleaned
+
+
+def _validate_number(
+    question: Question,
+    raw_answer: str,
+    *,
+    ballot_unit: str | None = None,
+) -> ValidationResult:
+    cleaned = _clean_number(raw_answer)
     if not cleaned:
         return _fail_result(raw_answer, "Empty number answer")
 
@@ -575,6 +595,13 @@ def _validate_number(question: Question, raw_answer: str) -> ValidationResult:
         return _fail_result(raw_answer, parse_err or "Invalid numeric answer")
 
     directives = _extract_number_directives(question.question)
+
+    if ballot_unit and not parsed.has_percent:
+        converted = _vote_amount(parsed, ballot_unit)
+        if converted is None:
+            return _fail_result(raw_answer, f"Incompatible ballot unit for {ballot_unit!r}")
+        value, unit = converted
+        parsed = replace(parsed, value=value, unit=unit)
 
     if directives.percent_mode == "percent" and not parsed.has_percent:
         return _fail_result(
@@ -708,6 +735,103 @@ def _validate_string(
         answer=cleaned,
         raw_answer=raw_answer,
     )
+
+
+_COMMON_PUNCTUATION = str.maketrans("，。（）！？", ",.()!?")
+_CURRENCY_UNITS = {
+    "¥": "元",
+    "￥": "元",
+    "RMB": "元",
+    "CNY": "元",
+    "$": "美元",
+    "US$": "美元",
+    "USD": "美元",
+}
+_UNIT_POWERS = {"千": 3, "万": 4, "亿": 8}
+_UNIT_TOKEN = rf"(?:{_UNIT_ALT}|USD|CNY|RMB|US\$|\$|￥|¥)"
+_CONTEXT_UNIT = re.compile(
+    rf"以\s*({_UNIT_TOKEN})\s*计|[（(]\s*({_UNIT_TOKEN})\s*[)）]|"
+    rf"(?:单位|unit)\s*[:：]\s*({_UNIT_TOKEN})|^\s*({_UNIT_TOKEN})\s*$",
+    re.IGNORECASE,
+)
+
+
+def vote_output_unit(question: Question, located: LocatedContext) -> str | None:
+    """Prefer the question's unit, then a single unambiguous unit in the located headers."""
+
+    def units(text: str) -> set[str]:
+        matches = _CONTEXT_UNIT.finditer(text)
+        tokens = (next(group for group in match.groups() if group) for match in matches)
+        return {_CURRENCY_UNITS.get(token.upper(), token) for token in tokens}
+
+    explicit = _extract_number_directives(question.question).expected_unit
+    if explicit:
+        return explicit
+    evidence = units(question.question)
+    if not evidence:
+        for table in located.tables:
+            for cell in table.table.cells:
+                if cell.row < table.table.header_row_count and cell.text:
+                    evidence.update(units(cell.text))
+    return next(iter(evidence)) if len(evidence) == 1 else None
+
+
+def _base_unit(unit: str) -> tuple[str, int]:
+    power = _UNIT_POWERS.get(unit[:1], 0)
+    base = unit[1:] if power else unit
+    return ("平方米" if base == "㎡" else base), power
+
+
+def _vote_amount(raw: _ParsedNumber, output_unit: str | None) -> tuple[Decimal, str] | None:
+    currency = _CURRENCY_UNITS.get(raw.currency, "")
+    source = raw.unit or currency or output_unit or ""
+    base, source_power = _base_unit(source)
+    target = output_unit or base
+    target_base, target_power = _base_unit(target)
+    if target_base != base or (currency and currency != base):
+        return None
+    sign, digits, exp = raw.value.as_tuple()
+    assert isinstance(exp, int)  # The number parser only accepts finite values.
+    return Decimal((sign, digits, exp + source_power - target_power)), target
+
+
+def _json_vote_number(text: str) -> tuple[Decimal]:
+    # A tagged number keeps JSON booleans distinct from 0 and 1 in Python equality.
+    return (Decimal(text),)
+
+
+def normalize_ballot(
+    question: Question,
+    answer: str,
+    raw_answer: str | None,
+    output_unit: str | None,
+) -> tuple[object, str] | None:
+    """Return an equivalence key and its validated submission value, or reject a unit conflict."""
+    if question.answer_format in (AnswerFormat.JSON, AnswerFormat.JSON_ARRAY):
+        return json.loads(
+            answer, parse_int=_json_vote_number, parse_float=_json_vote_number
+        ), answer
+    if question.answer_format == AnswerFormat.STRING:
+        return " ".join(answer.translate(_COMMON_PUNCTUATION).split()), answer
+
+    # Validation may strip units/currencies for submission. Retain their meaning in the vote,
+    # while honoring the precision requested by the question in the validated numeric value.
+    raw, _ = _parse_number_components(_clean_number(raw_answer or answer), allow_currency=True)
+    if raw is None:
+        return None
+    if raw.has_percent:
+        return (answer, "%"), answer
+    converted = _vote_amount(raw, output_unit)
+    if converted is None:
+        return None
+    value, target = converted
+    directives = _extract_number_directives(question.question)
+    rendered = _format_decimal_number(
+        value, precision=directives.precision, keep_commas=directives.keep_commas
+    )
+    if directives.keep_unit:
+        rendered += target
+    return (rendered, target), rendered
 
 
 def validate_submission_answer(answer_format: AnswerFormat, answer: str) -> tuple[str, ...]:
@@ -847,13 +971,14 @@ class AnswerValidator:
         raw_answer: str,
         *,
         artifact: LocatedContext | PageArtifact | Sequence[PageArtifact] | None = None,
+        ballot_unit: str | None = None,
     ) -> ValidationResult:
         """Validate and normalize a candidate answer according to question.answer_format."""
         pages = artifact.pages if isinstance(artifact, LocatedContext) else artifact
         if question.answer_format in (AnswerFormat.JSON, AnswerFormat.JSON_ARRAY):
             result = self._validate_json(question, raw_answer)
         elif question.answer_format == AnswerFormat.NUMBER:
-            result = _validate_number(question, raw_answer)
+            result = _validate_number(question, raw_answer, ballot_unit=ballot_unit)
         elif question.answer_format == AnswerFormat.STRING:
             result = _validate_string(raw_answer, artifact=pages)
         else:

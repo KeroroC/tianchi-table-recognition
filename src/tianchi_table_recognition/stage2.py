@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from functools import partial
-from typing import Any
 
+from tianchi_table_recognition.confidence import ConfidenceRouter
 from tianchi_table_recognition.gateway import BudgetExceededError, ComplianceError, ModelGateway
 from tianchi_table_recognition.locator import TableLocator, build_located_payload
 from tianchi_table_recognition.models import (
@@ -15,10 +15,17 @@ from tianchi_table_recognition.models import (
     QuestionResult,
     QuestionType,
     SolverPath,
+    VerificationMode,
+    VoteFallback,
 )
 from tianchi_table_recognition.preprocessing import PreparedPage
 from tianchi_table_recognition.rerecognition import LocalRerecognizer
-from tianchi_table_recognition.sandbox import PythonSandbox, SandboxResult, extract_python_code
+from tianchi_table_recognition.sandbox import (
+    DEFAULT_THINKING_CODEGEN_SYSTEM_PROMPT,
+    PythonSandbox,
+    SandboxResult,
+    extract_python_code,
+)
 from tianchi_table_recognition.structure import StructureSolver
 from tianchi_table_recognition.validator import AnswerValidator, validate_and_build_result
 
@@ -26,15 +33,6 @@ DEFAULT_EXTRACT_SYSTEM_PROMPT = (
     "You are an accurate table QA assistant. Answer strictly from the provided "
     "table grid and page context. Return only the final answer value with no "
     "explanation or markdown code fences."
-)
-
-DEFAULT_THINKING_CODEGEN_SYSTEM_PROMPT = (
-    "You are an accurate financial and tabular calculation assistant. Write a concise, "
-    "pure Python calculation script using `decimal.Decimal` (never float arithmetic for "
-    "financial sums/ratios) over the pre-populated variables `DATA`, `TABLES`, "
-    "`PAGE_CONTEXT`, and `QUESTION`. Allowed imports are strictly `decimal`, `math`, "
-    "`statistics`, `re`, and `json`. Assign the final answer to `RESULT` or define "
-    "`solve(data)`. Return Python code only."
 )
 
 DEFAULT_THINKING_FALLBACK_SYSTEM_PROMPT = (
@@ -169,14 +167,7 @@ class ThinkingSolver:
         located = self._locator.locate(question, artifact_list)
         prompt_context = build_located_payload(located)
         base_prompt = prompt_context.format_user_prompt(question)
-        sandbox_context: dict[str, Any] = {
-            "document_key": question.document_key,
-            "question": question.question,
-            "table_hint": question.table_hint or "",
-            "answer_format": question.answer_format.value,
-            "page_context": prompt_context.page_context,
-            "tables": prompt_context.tables_payload,
-        }
+        sandbox_context = prompt_context.sandbox_input(question)
 
         retry_count = 0
         sandbox_result: SandboxResult | None = None
@@ -281,9 +272,15 @@ class Stage2Router:
         locator: TableLocator | None = None,
         sandbox: PythonSandbox | None = None,
         rerecognizer: LocalRerecognizer | None = None,
+        verification_mode: VerificationMode = VerificationMode.OFF,
+        vote_fallback: VoteFallback = VoteFallback.PRIMARY,
     ) -> None:
         shared_validator = validator or AnswerValidator(gateway=gateway)
         shared_locator = locator or TableLocator()
+        shared_sandbox = sandbox or PythonSandbox()
+        self._confidence = ConfidenceRouter(
+            gateway, shared_locator, verification_mode, vote_fallback, shared_sandbox,
+        )
         self._rerecognizer = rerecognizer or LocalRerecognizer(
             gateway, locator=shared_locator, enabled=None,
         )
@@ -296,7 +293,7 @@ class Stage2Router:
             gateway=gateway,
             validator=shared_validator,
             locator=shared_locator,
-            sandbox=sandbox,
+            sandbox=shared_sandbox,
         )
         self._structure_solver = StructureSolver(
             gateway=gateway,
@@ -331,10 +328,12 @@ class Stage2Router:
                 status="failed",
                 error=f"Unsupported question_type={question.question_type!r}",
             )
-        return self._rerecognizer.verify_and_refine(
+        pages = [artifacts] if isinstance(artifacts, PageArtifact) else artifacts
+        result, evidence = self._rerecognizer.refine_with_evidence(
             question=question,
-            artifacts=artifacts,
+            artifacts=pages,
             preserved_pages=preserved_pages,
             initial_result=solve(question, artifacts),
             re_solve=partial(solve, question),
         )
+        return self._confidence.review(question, result, pages, evidence, preserved_pages)

@@ -15,7 +15,7 @@ from tianchi_table_recognition.gateway import (
     ModelTransport,
 )
 from tianchi_table_recognition.io_utils import atomic_write_text
-from tianchi_table_recognition.models import RunStage, RunStatus
+from tianchi_table_recognition.models import RunStage, RunStatus, VerificationMode, VoteFallback
 from tianchi_table_recognition.pipeline import (
     compare_existing_runs,
     export_existing_run,
@@ -75,6 +75,14 @@ def build_parser() -> argparse.ArgumentParser:
         "answers, or disable to skip all local visual rereads.",
     )
     run_parser.add_argument("--local-rerecognition-max-attempts", type=int, default=None)
+    run_parser.add_argument(
+        "--verification-mode", choices=list(VerificationMode),
+        help="Verify medium/low confidence answers by repeated sampling or across Qwen models",
+    )
+    run_parser.add_argument(
+        "--vote-fallback", choices=list(VoteFallback),
+        help="Preferred valid ballot when there is no strict majority",
+    )
     run_parser.add_argument("--max-concurrency", type=int, default=None)
     run_parser.add_argument("--max-retries", type=int, default=None)
     run_parser.add_argument("--retry-base-delay", type=float, default=None)
@@ -175,6 +183,8 @@ def main(
         retry_max_delay_seconds=getattr(args, "retry_max_delay", None),
         max_cost_cny=getattr(args, "max_cost_cny", None),
         max_calls=getattr(args, "max_calls", None),
+        vote_fallback=getattr(args, "vote_fallback", None),
+        verification_mode=getattr(args, "verification_mode", None),
         enable_image_enhancement=getattr(args, "image_enhancement", None),
         enable_table_region_crop=getattr(args, "table_region_crop", None),
         enable_local_rerecognition=getattr(args, "local_rerecognition", None),

@@ -11,6 +11,15 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
+DEFAULT_THINKING_CODEGEN_SYSTEM_PROMPT = (
+    "You are an accurate financial and tabular calculation assistant. Write a concise, "
+    "pure Python calculation script using `decimal.Decimal` (never float arithmetic for "
+    "financial sums/ratios) over the pre-populated variables `DATA`, `TABLES`, "
+    "`PAGE_CONTEXT`, and `QUESTION`. Allowed imports are strictly `decimal`, `math`, "
+    "`statistics`, `re`, and `json`. Assign the final answer to `RESULT` or define "
+    "`solve(data)`. Return Python code only."
+)
+
 ALLOWED_MODULES: frozenset[str] = frozenset({"decimal", "math", "statistics", "re", "json"})
 DEFAULT_TIMEOUT_SECONDS: float = 5.0
 

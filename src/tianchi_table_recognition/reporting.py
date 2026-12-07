@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from tianchi_table_recognition.io_utils import atomic_write_text
 from tianchi_table_recognition.models import (
     AnswerFormat,
+    ConfidenceLevel,
     ModelRole,
     NormalizationWarning,
     QuestionResult,
@@ -122,6 +123,21 @@ class SubtotalCheckMetrics(BaseModel):
     pass_rate: float | None = None
 
 
+class ConfidenceMetrics(BaseModel):
+    """Trigger rate among graded questions and majority rate among sampled questions."""
+
+    model_config = ConfigDict(frozen=True)
+
+    by_level: dict[ConfidenceLevel, int] = Field(
+        default_factory=lambda: dict.fromkeys(ConfidenceLevel, 0)
+    )
+    graded_count: int = 0
+    triggered_count: int = 0
+    consensus_count: int = 0
+    trigger_rate: float | None = None
+    self_consistency_rate: float | None = None
+
+
 class HealthReport(BaseModel):
     """Automated unsupervised quality and cost summary for a Run."""
 
@@ -160,6 +176,7 @@ class HealthReport(BaseModel):
         default_factory=LocalRerecognitionMetrics
     )
     subtotal_check: SubtotalCheckMetrics = Field(default_factory=SubtotalCheckMetrics)
+    confidence_routing: ConfidenceMetrics = Field(default_factory=ConfidenceMetrics)
     token_usage: TokenUsageSummary
 
 
@@ -450,7 +467,14 @@ def build_health_report(store: RunStore) -> HealthReport:
     json_repaired_count = 0
     vision_verified_count = 0
 
+    confidence_counts = dict.fromkeys(ConfidenceLevel, 0)
+    sampled_count = 0
+    consensus_count = 0
     for qid, res in results_by_id.items():
+        if res.confidence is not None:
+            confidence_counts[res.confidence.level] += 1
+            sampled_count += res.confidence.additional_samples > 0
+            consensus_count += res.confidence.majority is True
         errors = _strict_validation_errors(res)
         valid = _is_strictly_valid(res, errors)
 
@@ -547,6 +571,7 @@ def build_health_report(store: RunStore) -> HealthReport:
     else:
         subtotal_check = _parse_subtotal_check(meta.get("subtotal_check"))
 
+    graded_count = sum(confidence_counts.values())
     return HealthReport(
         run_id=run_id,
         generated_at=datetime.now(UTC).isoformat(),
@@ -578,6 +603,14 @@ def build_health_report(store: RunStore) -> HealthReport:
         vision_verified_count=vision_verified_count,
         local_rerecognition=local_rerecognition,
         subtotal_check=subtotal_check,
+        confidence_routing=ConfidenceMetrics(
+            by_level=confidence_counts,
+            graded_count=graded_count,
+            triggered_count=sampled_count,
+            consensus_count=consensus_count,
+            trigger_rate=_safe_rate(sampled_count, graded_count),
+            self_consistency_rate=_safe_rate(consensus_count, sampled_count),
+        ),
         token_usage=_aggregate_token_usage(ledger_entries),
     )
 
@@ -718,6 +751,21 @@ def render_health_report_markdown(report: HealthReport) -> str:
             )
     else:
         lines.append("None.")
+
+    routing = report.confidence_routing
+    lines.extend([
+        "", "## Confidence Routing", "",
+        "| Primary confidence | Questions |", "| --- | ---: |",
+    ])
+    for level, count in routing.by_level.items():
+        lines.append(f"| {level.value} | {count} |")
+    lines.extend([
+        "",
+        f"- Verification trigger rate (sampled/graded): {routing.triggered_count}/"
+        f"{routing.graded_count} ({_fmt_pct(routing.trigger_rate)})",
+        f"- Vote self-consistency (strict majority/sampled): {routing.consensus_count}/"
+        f"{routing.triggered_count} ({_fmt_pct(routing.self_consistency_rate)})",
+    ])
 
     tu = report.token_usage
     lines.extend(
@@ -877,6 +925,9 @@ class RunComparison(BaseModel):
     format_pass_rates: dict[str, MetricDelta]
     local_rerecognition_trigger_rate: MetricDelta
     local_rerecognition_correction_rate: MetricDelta = Field(default_factory=MetricDelta)
+    confidence_counts: dict[ConfidenceLevel, IntMetricDelta] = Field(default_factory=dict)
+    verification_trigger_rate: MetricDelta = Field(default_factory=MetricDelta)
+    vote_self_consistency_rate: MetricDelta = Field(default_factory=MetricDelta)
     subtotal_check_pass_rate: MetricDelta
     total_calls: IntMetricDelta
     total_tokens: IntMetricDelta
@@ -1068,6 +1119,20 @@ def compare_runs(store_a: RunStore, store_b: RunStore) -> RunComparison:
             report_a.local_rerecognition.correction_rate,
             report_b.local_rerecognition.correction_rate,
         ),
+        confidence_counts={
+            level: _int_delta(
+                report_a.confidence_routing.by_level[level],
+                report_b.confidence_routing.by_level[level],
+            )
+            for level in ConfidenceLevel
+        },
+        verification_trigger_rate=_float_delta(
+            report_a.confidence_routing.trigger_rate, report_b.confidence_routing.trigger_rate,
+        ),
+        vote_self_consistency_rate=_float_delta(
+            report_a.confidence_routing.self_consistency_rate,
+            report_b.confidence_routing.self_consistency_rate,
+        ),
         subtotal_check_pass_rate=_float_delta(
             report_a.subtotal_check.pass_rate,
             report_b.subtotal_check.pass_rate,
@@ -1153,6 +1218,15 @@ def render_comparison_markdown(comparison: RunComparison) -> str:
         f"{_fmt_pct(comparison.strict_json_pass_rate.run_b)} | "
         f"{_fmt_signed_pct(comparison.strict_json_pass_rate.delta)} |",
     ]
+    for level, counts in comparison.confidence_counts.items():
+        lines.append(f"| {level.value.title()} Confidence | {counts.run_a} | {counts.run_b} | "
+                     f"{_fmt_signed_int(counts.delta)} |")
+    for label, rate in [
+        ("Verification Trigger Rate", comparison.verification_trigger_rate),
+        ("Vote Self-consistency Rate", comparison.vote_self_consistency_rate),
+    ]:
+        lines.append(f"| {label} | {_fmt_pct(rate.run_a)} | {_fmt_pct(rate.run_b)} | "
+                     f"{_fmt_signed_pct(rate.delta)} |")
     for fmt_name, fmt_delta in comparison.format_pass_rates.items():
         lines.append(
             f"| Format Pass Rate (`{fmt_name}`) | {_fmt_pct(fmt_delta.run_a)} | "

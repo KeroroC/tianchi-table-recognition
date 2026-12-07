@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from tianchi_table_recognition.models import ModelRole
+from tianchi_table_recognition.models import ModelRole, VerificationMode, VoteFallback
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_CONFIG_PATH = _REPO_ROOT / "config" / "default.toml"
@@ -46,6 +46,8 @@ class CLIOverrides(BaseModel):
     retry_max_delay_seconds: float | None = None
     max_cost_cny: float | None = None
     max_calls: int | None = None
+    vote_fallback: VoteFallback | None = None
+    verification_mode: VerificationMode | None = None
     enable_image_enhancement: bool | None = None
     enable_table_region_crop: bool | None = None
     low_res_min_edge: int | None = None
@@ -83,6 +85,8 @@ class AppConfig(BaseModel):
     retry_max_delay_seconds: float = Field(default=16.0, ge=0.0)
     max_cost_cny: float | None = Field(default=None, ge=0.0)
     max_calls: int | None = Field(default=None, ge=0)
+    vote_fallback: VoteFallback = VoteFallback.PRIMARY
+    verification_mode: VerificationMode = VerificationMode.OFF
     enable_image_enhancement: bool = False
     enable_table_region_crop: bool = False
     low_res_min_edge: int = Field(default=900, ge=64)
@@ -150,6 +154,8 @@ def _apply_env(
     env_map: Mapping[str, str],
 ) -> None:
     str_keys = {
+        "TTR_VOTE_FALLBACK": "vote_fallback",
+        "TTR_VERIFICATION_MODE": "verification_mode",
         "TTR_BAILIAN_BASE_URL": "bailian_base_url",
         "TTR_WORK_DIR": "work_dir",
         "TTR_DATASET_DIR": "dataset_dir",
@@ -218,6 +224,8 @@ def _apply_cli(
     cli: CLIOverrides,
 ) -> None:
     cli_map: list[tuple[str, Any]] = [
+        ("vote_fallback", cli.vote_fallback),
+        ("verification_mode", cli.verification_mode),
         ("bailian_base_url", cli.bailian_base_url),
         ("work_dir", cli.work_dir),
         ("dataset_dir", cli.dataset_dir),
@@ -267,6 +275,8 @@ def load_config(
     raw = _load_toml(config_path or _DEFAULT_CONFIG_PATH)
 
     values: dict[str, Any] = {
+        "vote_fallback": raw.get("vote_fallback", "primary"),
+        "verification_mode": raw.get("verification_mode", "off"),
         "bailian_base_url": raw["bailian_base_url"],
         "work_dir": raw["work_dir"],
         "dataset_dir": raw.get("dataset_dir") or None,
@@ -317,6 +327,8 @@ def load_config(
 
     dataset_dir_raw = values["dataset_dir"]
     return AppConfig(
+        vote_fallback=VoteFallback(values["vote_fallback"]),
+        verification_mode=VerificationMode(values["verification_mode"]),
         bailian_base_url=str(values["bailian_base_url"]),
         work_dir=Path(values["work_dir"]),
         dataset_dir=Path(dataset_dir_raw) if dataset_dir_raw else None,

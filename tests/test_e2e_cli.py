@@ -1213,9 +1213,12 @@ def test_e2e_cli_stage2_routing_decimal_sandbox_fallback_and_structure_solver(
     assert results_data["002"]["python_retry_count"] == 0
     assert results_data["003"]["solver_path"] == "thinking_python"
     assert results_data["003"]["python_retry_count"] == 1
+    assert "sandbox_repaired" in results_data["003"]["confidence"]["reasons"]
     assert results_data["004"]["solver_path"] == "fallback_no_python"
     assert results_data["004"]["fallback_no_python"] is True
     assert results_data["004"]["python_retry_count"] == 1
+    assert "sandbox_fallback" in results_data["004"]["confidence"]["reasons"]
+    assert results_data["004"]["confidence"]["level"] == "low"
     assert results_data["005"]["solver_path"] == "structure_deterministic"
     assert results_data["005"]["vision_verified"] is False
     assert results_data["006"]["solver_path"] == "structure_vision_verify"

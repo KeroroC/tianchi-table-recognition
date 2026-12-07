@@ -25,6 +25,13 @@ local_rerecognition_max_attempts = 2
 local_rerecognition_margin_px = 8
 local_rerecognition_max_cells_per_round = 3
 
+# Grade all answers. "sample" and "cross-model" add up to two independent votes
+# for medium/low confidence. Cross-model uses distinct Qwen models. Structure votes use vision models with the original pages.
+verification_mode = "off"
+# Without a strict majority, "primary" prefers the flagship model for the evidence type;
+# "verifier" prefers the independent verification ballot.
+vote_fallback = "primary"
+
 [model_roles]
 vision_extract = "qwen-vl-max"
 vision_verify = "qwen-vl-max"

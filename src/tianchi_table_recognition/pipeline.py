@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
+from tianchi_table_recognition.confidence import verification_roles
 from tianchi_table_recognition.config import AppConfig
 from tianchi_table_recognition.dataset import load_dataset, load_submission_template
 from tianchi_table_recognition.gateway import (
@@ -24,11 +25,15 @@ from tianchi_table_recognition.gateway import (
 from tianchi_table_recognition.image_quality import ImageEnhancementConfig
 from tianchi_table_recognition.layout import LayoutAnalysisConfig
 from tianchi_table_recognition.models import (
+    ConfidenceDecision,
+    ConfidenceLevel,
     Question,
     QuestionResult,
+    QuestionType,
     RunStage,
     RunStatus,
     SourceDocumentRef,
+    VerificationMode,
 )
 from tianchi_table_recognition.preprocessing import OriginalPageStore
 from tianchi_table_recognition.reporting import (
@@ -233,6 +238,8 @@ def _record_failed_question(
     *,
     question: Question,
     error: str,
+    reason: str,
+    mode: VerificationMode,
     results_by_id: dict[str, QuestionResult],
     store: RunStore,
 ) -> None:
@@ -243,6 +250,7 @@ def _record_failed_question(
         answer_format=question.answer_format,
         status="failed",
         error=error,
+        confidence=ConfidenceDecision(level=ConfidenceLevel.LOW, reasons=(reason,), mode=mode),
     )
     results_by_id[question.id] = failed_res
     store.record_result(failed_res)
@@ -391,15 +399,19 @@ def run_pipeline(
             selected_ids = list(existing_meta["selected_ids"])
         results_by_id = store.load_results()
         prior_calls_used, prior_cost_cny_used = store.load_prior_usage(existing_meta)
-    else:
-        run_dir.mkdir(parents=True, exist_ok=True)
-        store.reset_for_fresh_run()
 
     loaded = load_dataset(
         config.questions_path,
         config.documents_dir_path,
         selected_ids=selected_ids,
     )
+
+    if stage != RunStage.STAGE1 and config.verification_mode == VerificationMode.CROSS_MODEL:
+        for visual in {q.question_type == QuestionType.STRUCTURE for q in loaded.questions}:
+            verification_roles(config.verification_mode, visual, config.model_for_role)
+    if not resume:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        store.reset_for_fresh_run()
 
     if stage == RunStage.STAGE1:
         pending_questions = list(loaded.questions)
@@ -463,7 +475,10 @@ def run_pipeline(
         margin_px=config.local_rerecognition_margin_px,
         max_cells_per_round=config.local_rerecognition_max_cells_per_round,
     )
-    solver = Stage2Router(gateway=gateway, validator=validator, rerecognizer=rerecognizer)
+    solver = Stage2Router(
+        gateway=gateway, validator=validator, rerecognizer=rerecognizer,
+        verification_mode=config.verification_mode, vote_fallback=config.vote_fallback,
+    )
     preprocessing_options = Stage1PreprocessingOptions(
         enable_image_enhancement=config.enable_image_enhancement,
         enable_table_region_crop=config.enable_table_region_crop,
@@ -482,6 +497,8 @@ def run_pipeline(
         "preprocessing_hash": preprocessing_options.cache_fingerprint(),
     }
     run_meta["stage2_options"] = {
+        "verification_mode": config.verification_mode,
+        "vote_fallback": config.vote_fallback,
         "subtotal_check": stage != RunStage.STAGE1,
         "enable_local_rerecognition": config.enable_local_rerecognition,
         "local_rerecognition_max_attempts": config.local_rerecognition_max_attempts,
@@ -610,6 +627,8 @@ def run_pipeline(
         if question.document_key not in extractions_by_doc:
             _record_failed_question(
                 question=question,
+                reason="missing_stage1_evidence",
+                mode=config.verification_mode,
                 error=stage1_errors.get(question.document_key, "Stage 1 extraction missing"),
                 results_by_id=results_by_id,
                 store=store,
@@ -632,6 +651,8 @@ def run_pipeline(
     def _on_stage2_err(question: Question, exc: Exception) -> None:
         _record_failed_question(
             question=question,
+            reason="stage2_error",
+            mode=config.verification_mode,
             error=str(exc),
             results_by_id=results_by_id,
             store=store,

@@ -500,3 +500,42 @@ def test_gateway_retries_respect_max_calls_budget(tmp_path: Path) -> None:
     assert transport.count_calls() == 2
     assert gw.calls_used == 2
     assert sleeps == [0.1]
+
+
+def test_concurrent_optional_votes_share_remaining_cny_and_cap_output_tokens(
+    tmp_path: Path,
+) -> None:
+    def consume_allowance(request: TransportRequest) -> TransportResponse:
+        time.sleep(0.01)
+        return TransportResponse(
+            content="42", prompt_tokens=60, completion_tokens=request.max_tokens
+        )
+
+    transport = FakeModelTransport(handler=consume_allowance)
+    gw = ModelGateway(
+        config=load_config(env={}),
+        transport=transport,
+        run_id="vote-budget",
+        ledger_path=tmp_path / "ledger.jsonl",
+        max_cost_cny=0.001,
+    )
+
+    def vote(_: int) -> bool:
+        try:
+            gw.invoke(
+                model_role=ModelRole.TEXT_REASON,
+                system_prompt="s",
+                user_prompt="q",
+                stage="vote",
+                optional=True,
+            )
+            return True
+        except BudgetExceededError as exc:
+            assert exc.reason == "max_cost_cny"
+            return False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sum(pool.map(vote, range(2))) == 1
+    assert 0 < transport.requests[0].max_tokens < 4096
+    assert gw.cost_cny_used <= 0.001
+    assert not gw.is_budget_exceeded

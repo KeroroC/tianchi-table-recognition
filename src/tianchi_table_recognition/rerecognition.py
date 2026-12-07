@@ -74,7 +74,8 @@ DEFAULT_LOCAL_RERECOGNITION_SYSTEM_PROMPT = (
 
 _HIGH_RISK_AMOUNT_RE = re.compile(
     r"(?:金额|收入|营收|利润|成本|费用|资产|负债|现金|余额|单价|总价|总额|合计|小计|"
-    r"元|万元|亿元|美元|人民币|¥|￥|\$|amount|revenue|profit|cost|price|balance|total)",
+    r"元|万元|亿元|美元|人民币|¥|￥|\$|(?:USD|CNY|RMB)(?=\s*[+-]?\d)|"
+    r"amount|revenue|profit|cost|price|balance|total)",
     re.IGNORECASE,
 )
 _HIGH_RISK_DATE_RE = re.compile(
@@ -275,9 +276,14 @@ def _is_high_risk_field(
             parts.append(ref.row_label)
         if ref.col_header:
             parts.append(ref.col_header)
-    haystack = "\n".join(parts)
+    return has_high_risk_marker("\n".join(parts))
+
+
+def has_high_risk_marker(text: str) -> bool:
+    """Recognize amount, date, percentage and identifier fields."""
+
     return any(
-        pattern.search(haystack)
+        pattern.search(text)
         for pattern in (
             _HIGH_RISK_AMOUNT_RE,
             _HIGH_RISK_DATE_RE,
@@ -590,13 +596,30 @@ class LocalRerecognizer:
         re_solve: Callable[[Sequence[PageArtifact]], QuestionResult],
     ) -> QuestionResult:
         """Inspect triggers, crop 2x/4x from original images via VISION_VERIFY, and re-solve."""
+        result, _ = self.refine_with_evidence(
+            question=question, artifacts=artifacts, preserved_pages=preserved_pages,
+            initial_result=initial_result, re_solve=re_solve,
+        )
+        return result
+
+    def refine_with_evidence(
+        self,
+        *,
+        question: Question,
+        artifacts: PageArtifact | Sequence[PageArtifact],
+        preserved_pages: Sequence[PreparedPage],
+        initial_result: QuestionResult,
+        re_solve: Callable[[Sequence[PageArtifact]], QuestionResult],
+    ) -> tuple[QuestionResult, Sequence[PageArtifact]]:
+        """Return the accepted answer and the exact table evidence used to derive it."""
+        original_pages = [artifacts] if isinstance(artifacts, PageArtifact) else artifacts
         if initial_result.raw_answer is not None and self._enabled is not True:
             if self._enabled is False or all(
                 check.final_passed for check in initial_result.subtotal_checks
             ):
-                return initial_result
+                return initial_result, original_pages
 
-        working_artifacts = [artifacts] if isinstance(artifacts, PageArtifact) else list(artifacts)
+        working_artifacts = list(original_pages)
         located = self._locator.locate(question, working_artifacts)
         reviews = AnswerValidator.review_subtotals(located)
 
@@ -604,10 +627,11 @@ class LocalRerecognizer:
             return tuple(review.outcome(page) for (page, _), review in reviews.items())
 
         if self._enabled is False:
-            return initial_result.model_copy(update={"subtotal_checks": outcomes()})
+            return initial_result.model_copy(update={"subtotal_checks": outcomes()}), original_pages
 
         pages_by_index = {page.page_index: page for page in preserved_pages}
         attempts_done = 0
+        best_pages = original_pages
         best_result = initial_result
         current_result = initial_result
         all_triggers: list[str] = []
@@ -718,9 +742,12 @@ class LocalRerecognizer:
             current_result = re_solve(accepted_pages)
             last_solved_pages = accepted_pages
             # A validated correction invalidates answers derived from the misread view.
-            if newly_balanced or current_result.status == "ok":
-                best_result = current_result
-            elif initial_result.status != "ok" and best_result.status != "ok":
+            if (
+                newly_balanced
+                or current_result.status == "ok"
+                or (initial_result.status != "ok" and best_result.status != "ok")
+            ):
+                best_pages = accepted_pages
                 best_result = current_result
             located = self._locator.locate(question, accepted_pages)
 
@@ -738,4 +765,4 @@ class LocalRerecognizer:
                 "local_rerecognition_skip_reason": skip_reason,
                 "vision_verified": best_result.vision_verified or (attempts_done > 0),
             }
-        )
+        ), best_pages

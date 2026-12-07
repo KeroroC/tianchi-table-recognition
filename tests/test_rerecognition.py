@@ -34,6 +34,7 @@ from tianchi_table_recognition.models import (
     QuestionType,
     TableCell,
     TableGrid,
+    VerificationMode,
 )
 from tianchi_table_recognition.pipeline import run_pipeline
 from tianchi_table_recognition.preprocessing import PreparedPage
@@ -179,9 +180,11 @@ def _router(
     max_attempts: int = 2,
     margin_px: int = 8,
     max_cells_per_round: int = 3,
+    verification_mode: VerificationMode = VerificationMode.OFF,
 ) -> Stage2Router:
     return Stage2Router(
         gateway=gateway,
+        verification_mode=verification_mode,
         rerecognizer=LocalRerecognizer(
             gateway=gateway,
             max_attempts=max_attempts,
@@ -253,7 +256,7 @@ def test_uncertain_target_cell_triggers_2x_local_rerecognition_and_writes_back(
         vision_texts=['{"text": "1,234.56"}'],
         answer_when_seen={'"1,234.56"': "1234.56"},
     )
-    router = _router(_make_gateway(tmp_path, transport))
+    router = _router(_make_gateway(tmp_path, transport), verification_mode=VerificationMode.SAMPLE)
 
     res = router.solve(_revenue_question(), [artifact], preserved_pages=[page])
 
@@ -262,6 +265,10 @@ def test_uncertain_target_cell_triggers_2x_local_rerecognition_and_writes_back(
     assert res.local_rerecognition_attempts == 1
     assert "uncertain_cell" in res.local_rerecognition_triggers
     assert res.local_rerecognition_corrected is True
+    assert res.confidence is not None
+    assert "rerecognition_corrected" in res.confidence.reasons
+    assert res.confidence.additional_samples == 2
+    assert res.confidence.majority is True  # Requires both stages to see the accepted grid.
 
     assert len(vision_requests) == 1
     outbound = vision_requests[0]

@@ -142,7 +142,7 @@ def _compute_deterministic_structure_answer(
     return None
 
 
-def _select_vision_images(
+def select_vision_images(
     located: LocatedContext,
     preserved_pages: Sequence[PreparedPage],
 ) -> list[EncodedImage]:
@@ -216,7 +216,7 @@ class StructureSolver:
                 )
             fallback_reasons = ("unrecognized_or_complex_structure_question",)
 
-        encoded_images = _select_vision_images(located, preserved_pages)
+        encoded_images = select_vision_images(located, preserved_pages)
         if not encoded_images:
             return QuestionResult(
                 question_id=question.id,

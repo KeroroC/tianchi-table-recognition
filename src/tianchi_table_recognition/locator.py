@@ -270,6 +270,16 @@ class LocatedPromptContext(BaseModel):
     tables_payload: list[dict[str, Any]]
     has_cross_page_continuation: bool
 
+    def sandbox_input(self, question: Question) -> dict[str, Any]:
+        return {
+            "document_key": question.document_key,
+            "question": question.question,
+            "table_hint": question.table_hint or "",
+            "answer_format": question.answer_format.value,
+            "page_context": self.page_context,
+            "tables": self.tables_payload,
+        }
+
     def format_user_prompt(
         self,
         question: Question,

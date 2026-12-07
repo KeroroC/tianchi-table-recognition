@@ -6,7 +6,8 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -314,6 +315,9 @@ class ModelGateway:
         self._sleep = sleep_fn
         self._semaphore = threading.BoundedSemaphore(self._max_concurrency)
         self._state_lock = threading.Lock()
+        self._budget_condition = threading.Condition(self._state_lock)
+        self._inflight = 0
+        self._optional_inflight = False
         self._calls_used = initial_calls_used
         self._cost_cny_used = round(initial_cost_cny_used, 8)
         self._budget_exceeded: BudgetExceededError | None = None
@@ -353,28 +357,27 @@ class ModelGateway:
         with self._state_lock:
             return self._budget_exceeded
 
-    def _check_budget_locked(self) -> BudgetExceededError | None:
+    def _check_budget_locked(self, *, optional: bool = False) -> BudgetExceededError | None:
         if self._budget_exceeded is not None:
             return self._budget_exceeded
+        reason: BudgetReason
         if self._max_calls is not None and self._calls_used >= self._max_calls:
-            self._budget_exceeded = BudgetExceededError(
-                reason="max_calls",
-                calls_used=self._calls_used,
-                max_calls=self._max_calls,
-                cost_cny_used=self._cost_cny_used,
-                max_cost_cny=self._max_cost_cny,
-            )
-            return self._budget_exceeded
-        if self._max_cost_cny is not None and self._cost_cny_used >= self._max_cost_cny:
-            self._budget_exceeded = BudgetExceededError(
-                reason="max_cost_cny",
-                calls_used=self._calls_used,
-                max_calls=self._max_calls,
-                cost_cny_used=self._cost_cny_used,
-                max_cost_cny=self._max_cost_cny,
-            )
-            return self._budget_exceeded
-        return None
+            reason = "max_calls"
+        elif self._max_cost_cny is not None and self._cost_cny_used >= self._max_cost_cny:
+            reason = "max_cost_cny"
+        else:
+            return None
+        error = BudgetExceededError(
+            reason=reason,
+            calls_used=self._calls_used,
+            max_calls=self._max_calls,
+            cost_cny_used=self._cost_cny_used,
+            max_cost_cny=self._max_cost_cny,
+        )
+        # Skip discretionary work without halting questions that can finish locally.
+        if not optional:
+            self._budget_exceeded = error
+        return error
 
     def check_budget(self) -> None:
         """Raise BudgetExceededError if the Run has reached its call or cost ceiling."""
@@ -383,12 +386,55 @@ class ModelGateway:
             if err is not None:
                 raise err
 
-    def _reserve_call_slot(self) -> None:
-        with self._state_lock:
-            err = self._check_budget_locked()
+    def _fit_optional_request(
+        self, request: TransportRequest, remaining: float
+    ) -> TransportRequest:
+        # Bound text input by UTF-8 bytes plus framing, and image input conservatively
+        # by pixels. Cap the completion before dispatch using the same rates as the ledger.
+        input_bound = 64 + len(request.system_prompt.encode()) + len(request.user_prompt.encode())
+        input_bound += sum(64 + image.width * image.height for image in request.images)
+        rates = self._config.pricing_for_model(request.model_id)
+        output_budget = remaining * 1000 - input_bound * rates.input
+        max_tokens = request.max_tokens
+        if rates.output and output_budget < max_tokens * rates.output:
+            max_tokens = int(output_budget / rates.output)
+        if output_budget < 0 or max_tokens < 1:
+            raise BudgetExceededError(
+                reason="max_cost_cny",
+                calls_used=self._calls_used,
+                max_calls=self._max_calls,
+                cost_cny_used=self._cost_cny_used,
+                max_cost_cny=self._max_cost_cny,
+            )
+        return request.model_copy(update={"max_tokens": max_tokens})
+
+    @contextmanager
+    def _call_slot(self, request: TransportRequest, optional: bool) -> Iterator[TransportRequest]:
+        with self._budget_condition:
+            # A cost-capped ballot needs settled spend. Required calls can still run together.
+            if self._max_cost_cny is not None:
+                if optional:
+                    self._budget_condition.wait_for(lambda: self._inflight == 0)
+                else:
+                    self._budget_condition.wait_for(lambda: not self._optional_inflight)
+            err = self._check_budget_locked(optional=optional)
             if err is not None:
                 raise err
+            if optional and self._max_cost_cny is not None:
+                request = self._fit_optional_request(
+                    request, self._max_cost_cny - self._cost_cny_used
+                )
+                self._optional_inflight = True
             self._calls_used += 1
+            self._inflight += 1
+        try:
+            yield request
+        finally:
+            with self._budget_condition:
+                self._inflight -= 1
+                if optional:
+                    self._optional_inflight = False
+                self._budget_condition.notify_all()
 
     def model_for_role(self, model_role: ModelRole) -> str:
         """Resolve and compliance-validate the model ID for a logical Model Role."""
@@ -406,6 +452,7 @@ class ModelGateway:
         question_id: str | None = None,
         temperature: float = 0.0,
         max_tokens: int = 4096,
+        optional: bool = False,
     ) -> TransportResponse:
         """Validate compliance guardrails, execute via ModelTransport, and record audit ledger."""
         validate_bailian_url(self._config.bailian_base_url)
@@ -424,51 +471,55 @@ class ModelGateway:
             max_tokens=max_tokens,
         )
 
-        for attempt in range(1, self._max_retries + 2):
-            self._reserve_call_slot()
-            started = time.perf_counter()
+        # Optional ballots already have independent samples; each consumes at most one call.
+        retries = 0 if optional else self._max_retries
+        for attempt in range(1, retries + 2):
             try:
-                with self._semaphore:
-                    response = self._transport.send(request)
+                with self._semaphore, self._call_slot(request, optional) as admitted:
+                    return self._send(admitted, attempt)
             except Exception as exc:
-                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-                self._append_ledger_entry(
-                    request=request,
-                    response=None,
-                    latency_ms=elapsed_ms,
-                    status="error",
-                    error=str(exc),
-                    attempt=attempt,
+                if not is_transient_error(exc) or attempt > retries:
+                    raise
+                self.check_budget()
+                delay = min(
+                    self._retry_base_delay_seconds * (2 ** (attempt - 1)),
+                    self._retry_max_delay_seconds,
                 )
-                if is_transient_error(exc) and attempt <= self._max_retries:
-                    self.check_budget()
-                    delay = min(
-                        self._retry_base_delay_seconds * (2 ** (attempt - 1)),
-                        self._retry_max_delay_seconds,
-                    )
-                    self._sleep(delay)
-                    continue
-                raise
-
-            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-            cost_cny = self._estimate_cost_cny(
-                request.model_id,
-                response.prompt_tokens,
-                response.completion_tokens,
-            )
-            with self._state_lock:
-                self._cost_cny_used = round(self._cost_cny_used + cost_cny, 8)
-            self._append_ledger_entry(
-                request=request,
-                response=response,
-                latency_ms=elapsed_ms,
-                status="ok",
-                error=None,
-                attempt=attempt,
-            )
-            return response
+                self._sleep(delay)
 
         raise AssertionError("Unreachable retry loop exit")
+
+    def _send(self, request: TransportRequest, attempt: int) -> TransportResponse:
+        started = time.perf_counter()
+        try:
+            response = self._transport.send(request)
+        except Exception as exc:
+            self._append_ledger_entry(
+                request=request,
+                response=None,
+                latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                status="error",
+                error=str(exc),
+                attempt=attempt,
+            )
+            raise
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+        cost_cny = self._estimate_cost_cny(
+            request.model_id,
+            response.prompt_tokens,
+            response.completion_tokens,
+        )
+        with self._state_lock:
+            self._cost_cny_used = round(self._cost_cny_used + cost_cny, 8)
+        self._append_ledger_entry(
+            request=request,
+            response=response,
+            latency_ms=elapsed_ms,
+            status="ok",
+            error=None,
+            attempt=attempt,
+        )
+        return response
 
     def _estimate_cost_cny(
         self, model_id: str, prompt_tokens: int, completion_tokens: int
