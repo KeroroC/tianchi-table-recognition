@@ -14,6 +14,7 @@ from tests.fakes import FakeModelTransport
 from tests.fixtures_factory import (
     SyntheticQuestionRow,
     create_synthetic_image,
+    synthetic_grid,
     write_questions_workbook,
     write_submission_template,
 )
@@ -757,3 +758,69 @@ def test_run_pipeline_local_rerecognition_e2e_and_health_report(tmp_path: Path) 
     md_text = summary.health_report_md_path.read_text(encoding="utf-8")
     assert "50.00%" in md_text
     assert "100.00%" in md_text
+
+
+@pytest.mark.parametrize(
+    ("reads", "answer", "scales"),
+    [
+        (['{"text":"10"}'], "10", [2]),
+        (['{"text":"18"}', '{"text":"10"}'], "10", [2, 4]),
+        (['{"text":"18"}', '{"text":null}'], "19", [2, 4]),
+    ],
+)
+def test_subtotal_discrepancy_only_rereads_intersection_and_solves_consistent_view(
+    tmp_path: Path,
+    reads: list[str],
+    answer: str,
+    scales: list[int],
+) -> None:
+    table = synthetic_grid(
+        [
+            ["项目", "一月", "二月", "Total"],
+            ["甲", "19", "20", "30"],
+            ["乙", "30", "40", "70"],
+            ["合计", "40", "60", "100"],
+        ]
+    )
+    artifact = _revenue_artifact(revenue_text="0", revenue_uncertain=False).model_copy(
+        update={"tables": [table]}
+    )
+    transport, requests = _grid_aware_handler(
+        vision_texts=reads,
+        answer_when_seen={'"text": "10"': "10", '"text": "18"': "18", '"text": "19"': "19"},
+    )
+    result = _router(_make_gateway(tmp_path, transport)).solve(
+        _revenue_question(), artifact, preserved_pages=[_make_page(tmp_path)]
+    )
+    assert result.answer == answer
+    assert len(requests) == len(scales)
+    for request, scale in zip(requests, scales, strict=True):
+        assert "Row: 1\nCol: 1\n" in request.user_prompt
+        assert f"CropScale: {scale}x" in request.user_prompt
+    assert all(
+        '"text": "18"' not in r.user_prompt
+        for r in transport.requests
+        if r.model_role == ModelRole.TEXT_REASON
+    )
+    assert table.cells[5].text == "19"
+    assert result.subtotal_checks[0].initial_passed is False
+    assert result.subtotal_checks[0].final_passed == (answer == "10")
+
+
+def test_one_axis_failure_checks_unread_cells_within_round_budget(tmp_path: Path) -> None:
+    table = synthetic_grid(
+        [["项目", "金额"], ["甲", "3"], ["乙", "4"], ["丙", "55"], ["小计", "12"]]
+    )
+    artifact = _revenue_artifact(revenue_text="0", revenue_uncertain=False).model_copy(
+        update={"tables": [table]}
+    )
+    transport, requests = _grid_aware_handler(
+        vision_texts=['{"text":"12"}', '{"text":"3"}', '{"text":"4"}', '{"text":"5"}'],
+        answer_when_seen={'"text": "5"': "5", '"text": "55"': "55"},
+    )
+    result = _router(_make_gateway(tmp_path, transport), max_cells_per_round=2).solve(
+        _revenue_question(), artifact, preserved_pages=[_make_page(tmp_path)]
+    )
+    assert result.answer == "5"
+    assert len(requests) == 4
+    assert result.subtotal_checks[0].final_passed

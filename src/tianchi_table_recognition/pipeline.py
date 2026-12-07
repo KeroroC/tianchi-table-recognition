@@ -485,6 +485,7 @@ def run_pipeline(
         "preprocessing_hash": preprocessing_options.cache_fingerprint(),
     }
     run_meta["stage2_options"] = {
+        "subtotal_check": stage != RunStage.STAGE1,
         "enable_local_rerecognition": config.enable_local_rerecognition,
         "local_rerecognition_max_attempts": config.local_rerecognition_max_attempts,
         "local_rerecognition_margin_px": config.local_rerecognition_margin_px,

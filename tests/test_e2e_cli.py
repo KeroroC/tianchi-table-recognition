@@ -18,6 +18,7 @@ from tests.fixtures_factory import (
     create_synthetic_scanned_pdf,
     create_synthetic_table_page,
     create_synthetic_text_pdf,
+    synthetic_grid,
     write_questions_workbook,
     write_submission_template,
 )
@@ -1547,7 +1548,9 @@ def test_e2e_cli_auto_generates_health_report_for_full_subset_budget_and_stage1_
     assert full_report["strict_json_validity"]["pass_rate"] == 1.0
     assert full_report["token_usage"]["total_calls"] == 6
     assert full_report["local_rerecognition"]["enabled"] is False
-    assert full_report["subtotal_check"]["enabled"] is False
+    assert full_report["subtotal_check"]["enabled"] is True
+    assert full_report["subtotal_check"]["checked_count"] == 0
+    assert full_report["subtotal_check"]["pass_rate"] is None
     full_md = full_md_path.read_text(encoding="utf-8")
     for fname in forbidden:
         assert fname not in full_json_path.read_text(encoding="utf-8")
@@ -2035,3 +2038,74 @@ def test_e2e_cli_quality_routing_and_table_region_cropping_with_cache_isolation(
     assert transport.count_calls(ModelRole.VISION_EXTRACT) == 10
     assert len(list((work_dir / "cache" / "page_artifacts").glob("*.json"))) == 10
 
+
+@pytest.mark.parametrize("misread", [True, False])
+def test_subtotal_repair_recomputes_answers_and_reports_per_table(
+    tmp_path: Path,
+    misread: bool,
+) -> None:
+    dataset = tmp_path / "dataset"
+    create_synthetic_image(dataset / "docs" / "monthly.png")
+    rows = [
+        SyntheticQuestionRow("q1", "monthly.png", "extract", "A January?", None, "number"),
+        SyntheticQuestionRow("q2", "monthly.png", "thinking", "Double A January?", None, "number"),
+    ]
+    write_questions_workbook(dataset / "tests.xlsx", rows)
+    write_submission_template(dataset / "submission_template.xlsx", [r.id for r in rows])
+    table = synthetic_grid(
+        [
+            ["Item", "January", "February", "Total"],
+            ["A", "19" if misread else "10", "20", "30"],
+            ["B", "30", "40", "70"],
+            ["合计", "40", "60", "100"],
+        ]
+    )
+
+    def handler(req: TransportRequest) -> TransportResponse:
+        if req.model_role == ModelRole.VISION_EXTRACT:
+            content = json.dumps({"tables": [table.model_dump()]})
+        elif req.model_role == ModelRole.VISION_VERIFY:
+            content = '{"text": "10", "uncertain": false}'
+        elif req.question_id == "q2":
+            content = "RESULT = Decimal(TABLES[0]['cells'][5]['text']) * 2"
+            content = "from decimal import Decimal\n" + content
+        else:
+            payload = json.loads(req.user_prompt.split("TablesJSON: ")[1])
+            content = payload[0]["cells"][5]["text"]
+        return TransportResponse(
+            content=content, prompt_tokens=1, completion_tokens=1, total_tokens=2
+        )
+
+    transport = FakeModelTransport(handler=handler)
+    work = tmp_path / "work"
+    output = tmp_path / "submission.xlsx"
+    rc = main(
+        [
+            "run",
+            "--dataset-dir",
+            str(dataset),
+            "--documents-dir",
+            "docs",
+            "--work-dir",
+            str(work),
+            "--run-id",
+            "subtotal",
+            "--local-rerecognition",
+            "--output",
+            str(output),
+        ],
+        transport=transport,
+    )
+    assert rc == EXIT_OK
+    wb = load_workbook(output)
+    assert list(wb.active.values)[1:] == [("q1", "10"), ("q2", "20")]
+    wb.close()
+    assert transport.count_calls(ModelRole.VISION_EXTRACT) == 1
+    assert transport.count_calls(ModelRole.VISION_VERIFY) == (2 if misread else 0)
+    report_dir = work / "runs" / "subtotal"
+    metrics = json.loads((report_dir / "health_report.json").read_text())["subtotal_check"]
+    assert metrics["checked_count"] == 1
+    assert metrics["initial_pass_rate"] == (0.0 if misread else 1.0)
+    assert metrics["repaired_count"] == int(misread)
+    assert metrics["pass_rate"] == 1.0
+    assert "100.00%" in (report_dir / "health_report.md").read_text()

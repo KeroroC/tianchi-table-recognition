@@ -108,12 +108,15 @@ class LocalRerecognitionMetrics(BaseModel):
 
 
 class SubtotalCheckMetrics(BaseModel):
-    """Extensible slot for Phase 3 row/column subtotal consistency check metrics."""
+    """Consistency of distinct numeric tables before and after local re-recognition."""
 
     model_config = ConfigDict(frozen=True)
 
     enabled: bool = False
     checked_count: int | None = None
+    initial_passed_count: int | None = None
+    initial_pass_rate: float | None = None
+    repaired_count: int | None = None
     passed_count: int | None = None
     failed_count: int | None = None
     pass_rate: float | None = None
@@ -260,6 +263,31 @@ def _parse_subtotal_check(raw: Any) -> SubtotalCheckMetrics:
         num_field="passed_count",
         denom_field="checked_count",
         rate_field="pass_rate",
+    )
+
+
+def _summarize_subtotals(results: Sequence[QuestionResult]) -> SubtotalCheckMetrics:
+    # Questions share Stage 1 tables. Count a repair once, even after a resumed Run.
+    checked: set[tuple[str, int, str]] = set()
+    initial_passes: set[tuple[str, int, str]] = set()
+    final_passes: set[tuple[str, int, str]] = set()
+    for result in results:
+        for check in result.subtotal_checks:
+            key = (result.document_key, check.page_index, check.table_id)
+            checked.add(key)
+            if check.initial_passed:
+                initial_passes.add(key)
+            if check.final_passed:
+                final_passes.add(key)
+    return SubtotalCheckMetrics(
+        enabled=True,
+        checked_count=len(checked),
+        initial_passed_count=len(initial_passes),
+        initial_pass_rate=_safe_rate(len(initial_passes), len(checked)),
+        repaired_count=len(final_passes - initial_passes),
+        passed_count=len(final_passes),
+        failed_count=len(checked - final_passes),
+        pass_rate=_safe_rate(len(final_passes), len(checked)),
     )
 
 
@@ -508,6 +536,14 @@ def build_health_report(store: RunStore) -> HealthReport:
         else:
             local_rerecognition = LocalRerecognitionMetrics()
 
+    stage2_options = meta.get("stage2_options")
+    if (isinstance(stage2_options, Mapping) and stage2_options.get("subtotal_check")) or any(
+        res.subtotal_checks for res in results_by_id.values()
+    ):
+        subtotal_check = _summarize_subtotals(list(results_by_id.values()))
+    else:
+        subtotal_check = _parse_subtotal_check(meta.get("subtotal_check"))
+
     return HealthReport(
         run_id=run_id,
         generated_at=datetime.now(UTC).isoformat(),
@@ -538,7 +574,7 @@ def build_health_report(store: RunStore) -> HealthReport:
         solver_path_counts=dict(sorted(solver_path_counts.items())),
         vision_verified_count=vision_verified_count,
         local_rerecognition=local_rerecognition,
-        subtotal_check=_parse_subtotal_check(meta.get("subtotal_check")),
+        subtotal_check=subtotal_check,
         token_usage=_aggregate_token_usage(ledger_entries),
     )
 
@@ -643,6 +679,13 @@ def render_health_report_markdown(report: HealthReport) -> str:
 
     sc = report.subtotal_check
     if sc.enabled:
+        if sc.initial_passed_count is not None:
+            lines.append(
+                f"| Row/Col Subtotal Check (initial) | enabled | "
+                f"{sc.initial_passed_count}/{sc.checked_count} passed | "
+                f"{_fmt_pct(sc.initial_pass_rate)} |"
+            )
+            lines.append(f"| Subtotal Repairs | enabled | {sc.repaired_count} tables | - |")
         lines.append(
             f"| Row/Col Subtotal Check | enabled | {sc.passed_count}/{sc.checked_count} passed | "
             f"{_fmt_pct(sc.pass_rate)} |"

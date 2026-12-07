@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Any
 
 from tianchi_table_recognition.gateway import BudgetExceededError, ComplianceError, ModelGateway
@@ -283,7 +284,8 @@ class Stage2Router:
     ) -> None:
         shared_validator = validator or AnswerValidator(gateway=gateway)
         shared_locator = locator or TableLocator()
-        self._rerecognizer = rerecognizer
+        self._visual_enabled = rerecognizer is not None
+        self._rerecognizer = rerecognizer or LocalRerecognizer(gateway, locator=shared_locator)
         self._extract_solver = ExtractSolver(
             gateway=gateway,
             validator=shared_validator,
@@ -314,28 +316,25 @@ class Stage2Router:
             QuestionType.THINKING: self._thinking_solver,
         }
         text_solver = text_solvers.get(question.question_type)
+        solve: Callable[[Question, PageArtifact | Sequence[PageArtifact]], QuestionResult]
         if text_solver is not None:
-            initial = text_solver.solve(question, artifacts)
-            if self._rerecognizer is None:
-                return initial
-            return self._rerecognizer.verify_and_refine(
-                question=question,
-                artifacts=artifacts,
-                preserved_pages=preserved_pages,
-                initial_result=initial,
-                re_solve=lambda updated: text_solver.solve(question, updated),
+            solve = text_solver.solve
+        elif question.question_type == QuestionType.STRUCTURE:
+            solve = partial(self._structure_solver.solve, preserved_pages=preserved_pages)
+        else:
+            return QuestionResult(
+                question_id=question.id,
+                document_key=question.document_key,
+                question_type=question.question_type,
+                answer_format=question.answer_format,
+                status="failed",
+                error=f"Unsupported question_type={question.question_type!r}",
             )
-        if question.question_type == QuestionType.STRUCTURE:
-            return self._structure_solver.solve(
-                question,
-                artifacts,
-                preserved_pages=preserved_pages,
-            )
-        return QuestionResult(
-            question_id=question.id,
-            document_key=question.document_key,
-            question_type=question.question_type,
-            answer_format=question.answer_format,
-            status="failed",
-            error=f"Unsupported question_type={question.question_type!r}",
+        return self._rerecognizer.verify_and_refine(
+            question=question,
+            artifacts=artifacts,
+            preserved_pages=preserved_pages,
+            initial_result=solve(question, artifacts),
+            re_solve=partial(solve, question),
+            visual_enabled=self._visual_enabled,
         )

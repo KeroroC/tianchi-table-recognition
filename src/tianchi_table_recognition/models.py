@@ -384,6 +384,17 @@ class PageArtifact(BaseModel):
     table_regions: list[TableRegion] = Field(default_factory=list)
 
 
+class TableSubtotalOutcome(BaseModel):
+    """Table-level evidence retained in the per-question Run checkpoint."""
+
+    model_config = ConfigDict(frozen=True)
+
+    page_index: int
+    table_id: str
+    initial_passed: bool
+    final_passed: bool
+
+
 class QuestionResult(BaseModel):
     """Per-Question execution outcome within a Run."""
 
@@ -407,3 +418,4 @@ class QuestionResult(BaseModel):
     local_rerecognition_triggers: tuple[str, ...] = ()
     local_rerecognition_corrected: bool = False
     local_rerecognition_skip_reason: str | None = None
+    subtotal_checks: tuple[TableSubtotalOutcome, ...] = ()

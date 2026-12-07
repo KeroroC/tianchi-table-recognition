@@ -14,6 +14,8 @@ import pymupdf
 from openpyxl import Workbook
 from PIL import Image, ImageDraw, ImageFont
 
+from tianchi_table_recognition.models import TableCell, TableGrid
+
 
 @dataclass(frozen=True)
 class SyntheticQuestionRow:
@@ -399,4 +401,18 @@ def create_synthetic_table_page(
         upright_height=height,
         upright_table_rects=tuple(upright_rects),
         original_table_rects=tuple(final_rects),
+    )
+
+
+def synthetic_grid(rows: list[list[str]], *, header_rows: int = 1) -> TableGrid:
+    return TableGrid(
+        table_id="t1",
+        row_count=len(rows),
+        col_count=len(rows[0]),
+        header_row_count=header_rows,
+        cells=[
+            TableCell(row=r, col=c, text=text, bbox=[40 * c, 20 * r, 40 * c + 40, 20 * r + 20])
+            for r, row in enumerate(rows)
+            for c, text in enumerate(row)
+        ],
     )

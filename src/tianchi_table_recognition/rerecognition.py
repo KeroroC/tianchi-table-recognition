@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from itertools import islice
 from typing import Any
 
 from PIL import Image
@@ -30,8 +31,10 @@ from tianchi_table_recognition.models import (
     QuestionType,
     TableCell,
     TableGrid,
+    TableSubtotalOutcome,
 )
 from tianchi_table_recognition.preprocessing import PreparedPage
+from tianchi_table_recognition.subtotals import TableSubtotalReview
 from tianchi_table_recognition.text_matching import (
     extract_search_tokens,
     normalize_text_for_match,
@@ -46,6 +49,7 @@ LOCAL_RERECOGNITION_STAGE = "stage2_local_rerecognition"
 class RerecognitionTrigger(StrEnum):
     """Trigger reasons for Layer 4 local visual re-recognition."""
 
+    SUBTOTAL_MISMATCH = "subtotal_mismatch"
     UNCERTAIN_CELL = "uncertain_cell"
     VALIDATION_FAILED = "validation_failed"
     HIGH_RISK_LOW_CONFIDENCE = "high_risk_low_confidence"
@@ -167,6 +171,10 @@ class _LocatedCellRef:
     row_label: str
     col_header: str
     relevance_score: float
+
+    @property
+    def key(self) -> tuple[int, str, int]:
+        return self.page_index, self.table_id, self.cell_index
 
 
 def _cell_spans_overlap(a_start: int, a_span: int, b_start: int, b_span: int) -> bool:
@@ -434,25 +442,6 @@ def _select_candidate_cells(
     return []
 
 
-def _has_croppable_box(
-    ref: _LocatedCellRef,
-    pages_by_index: dict[int, PreparedPage],
-    margin_px: int,
-) -> bool:
-    page = pages_by_index.get(ref.page_index)
-    if page is None:
-        return False
-    return (
-        _safe_crop_box(
-            ref.cell.bbox,
-            page_width=page.width,
-            page_height=page.height,
-            margin_px=margin_px,
-        )
-        is not None
-    )
-
-
 def _parse_vision_cell_response(raw_content: str) -> tuple[str | None, bool]:
     cleaned = strip_json_fences(raw_content)
     try:
@@ -534,6 +523,61 @@ class LocalRerecognizer:
         self._locator = locator or TableLocator()
         self._system_prompt = system_prompt
 
+    def _crops(
+        self,
+        refs: Sequence[_LocatedCellRef],
+        pages: dict[int, PreparedPage],
+        scale: int,
+    ) -> Iterator[tuple[_LocatedCellRef, EncodedImage]]:
+        for ref in refs:
+            page = pages.get(ref.page_index)
+            if page is None:
+                continue
+            crop = crop_cell_image(
+                page,
+                ref.cell.bbox,
+                scale=scale,
+                margin_px=self._margin_px,
+                max_edge=self._max_edge,
+            )
+            if crop is not None:
+                yield ref, crop
+
+    def _read_cell(
+        self,
+        question: Question,
+        ref: _LocatedCellRef,
+        crop: EncodedImage,
+        scale: int,
+    ) -> tuple[str | None, bool] | None:
+        user_prompt = "\n".join(
+            [
+                f"DocumentKey: {question.document_key}",
+                f"TableID: {ref.table_id}",
+                f"Row: {ref.cell.row}",
+                f"Col: {ref.cell.col}",
+                f"RowLabel: {ref.row_label}",
+                f"ColHeader: {ref.col_header}",
+                f"PreviousText: {ref.cell.text if ref.cell.text is not None else 'null'}",
+                f"CropScale: {scale}x",
+            ]
+        )
+        try:
+            response = self._gateway.invoke(
+                model_role=ModelRole.VISION_VERIFY,
+                system_prompt=self._system_prompt,
+                user_prompt=user_prompt,
+                images=[crop],
+                stage=LOCAL_RERECOGNITION_STAGE,
+                document_key=question.document_key,
+                question_id=question.id,
+            )
+        except (ComplianceError, BudgetExceededError):
+            raise
+        except Exception:
+            return None
+        return _parse_vision_cell_response(response.content)
+
     def verify_and_refine(
         self,
         *,
@@ -542,116 +586,102 @@ class LocalRerecognizer:
         preserved_pages: Sequence[PreparedPage],
         initial_result: QuestionResult,
         re_solve: Callable[[Sequence[PageArtifact]], QuestionResult],
+        visual_enabled: bool = True,
     ) -> QuestionResult:
         """Inspect triggers, crop 2x/4x from original images via VISION_VERIFY, and re-solve."""
-        if question.question_type not in (QuestionType.EXTRACT, QuestionType.THINKING):
-            return initial_result
-
-        working_artifacts: list[PageArtifact] = (
-            [artifacts] if isinstance(artifacts, PageArtifact) else list(artifacts)
-        )
+        working_artifacts = [artifacts] if isinstance(artifacts, PageArtifact) else list(artifacts)
         located = self._locator.locate(question, working_artifacts)
-        target_cells = _select_target_cells(question, located)
-        initial_triggers = _detect_triggers(question, located, target_cells, initial_result)
+        reviews = {}
+        for item in located.tables:
+            review = TableSubtotalReview.start(item.table, continuation=item.is_continuation)
+            if review is not None:
+                reviews[item.page_index, item.table.table_id] = review
 
-        if not initial_triggers:
-            return initial_result
-
-        candidates = _select_candidate_cells(
-            target_cells,
-            initial_triggers,
-            max_cells=self._max_cells_per_round,
-        )
-        if not candidates:
-            return initial_result.model_copy(
-                update={
-                    "local_rerecognition_triggers": initial_triggers,
-                    "local_rerecognition_skip_reason": RerecognitionSkipReason.NO_TARGET_CELLS,
-                }
+        def outcomes() -> tuple[TableSubtotalOutcome, ...]:
+            return tuple(
+                TableSubtotalOutcome(
+                    page_index=page,
+                    table_id=table_id,
+                    initial_passed=review.initial_passed,
+                    final_passed=review.final_passed,
+                )
+                for (page, table_id), review in reviews.items()
             )
+
+        if not visual_enabled:
+            return initial_result.model_copy(update={"subtotal_checks": outcomes()})
 
         pages_by_index = {page.page_index: page for page in preserved_pages}
-        if not any(ref.page_index in pages_by_index for ref in candidates):
-            return initial_result.model_copy(
-                update={
-                    "local_rerecognition_triggers": initial_triggers,
-                    "local_rerecognition_skip_reason": (
-                        RerecognitionSkipReason.MISSING_PRESERVED_PAGE
-                    ),
-                }
-            )
-
-        if not any(_has_croppable_box(ref, pages_by_index, self._margin_px) for ref in candidates):
-            return initial_result.model_copy(
-                update={
-                    "local_rerecognition_triggers": initial_triggers,
-                    "local_rerecognition_skip_reason": RerecognitionSkipReason.NO_USABLE_BBOX,
-                }
-            )
-
-        all_triggers = list(initial_triggers)
         attempts_done = 0
         best_result = initial_result
-        current_located = located
-        current_targets = target_cells
-        current_triggers = initial_triggers
-
+        current_result = initial_result
+        all_triggers: list[str] = []
+        skip_reason = None
+        last_solved_pages = working_artifacts
+        confirmed: set[tuple[int, str, int]] = set()
         for attempt in range(1, self._max_attempts + 1):
+            suspects: list[_LocatedCellRef] = []
+            for artifact in working_artifacts:
+                for table in artifact.tables:
+                    review = reviews.get((artifact.page_index, table.table_id))
+                    if review is not None:
+                        suspects.extend(
+                            _LocatedCellRef(
+                                artifact.page_index,
+                                table.table_id,
+                                index,
+                                table.cells[index],
+                                "",
+                                "",
+                                0.0,
+                            )
+                            for index in review.suspects
+                        )
+            # With only one failed equation several cells are equally plausible.
+            suspects.sort(key=lambda ref: ref.key in confirmed)
             scale = 2 if attempt == 1 else 4
-            round_candidates = _select_candidate_cells(
-                current_targets,
-                current_triggers,
-                max_cells=self._max_cells_per_round,
+            crops = list(
+                islice(self._crops(suspects, pages_by_index, scale), self._max_cells_per_round)
             )
-            croppable: list[tuple[_LocatedCellRef, PreparedPage, EncodedImage]] = []
-            for ref in round_candidates:
-                page = pages_by_index.get(ref.page_index)
-                if page is None:
-                    continue
-                crop = crop_cell_image(
-                    page,
-                    ref.cell.bbox,
-                    scale=scale,
-                    margin_px=self._margin_px,
-                    max_edge=self._max_edge,
-                )
-                if crop is not None:
-                    croppable.append((ref, page, crop))
-
-            if not croppable:
+            subtotal_trial = bool(crops)
+            triggers: list[str] = [RerecognitionTrigger.SUBTOTAL_MISMATCH] if suspects else []
+            candidates = suspects
+            if question.question_type in (QuestionType.EXTRACT, QuestionType.THINKING):
+                targets = _select_target_cells(question, located)
+                answer_triggers = _detect_triggers(question, located, targets, current_result)
+                triggers.extend(answer_triggers)
+                if answer_triggers and not crops:
+                    answer_candidates = _select_candidate_cells(
+                        targets,
+                        answer_triggers,
+                        max_cells=self._max_cells_per_round,
+                    )
+                    candidates = [*suspects, *answer_candidates]
+                    crops = list(self._crops(answer_candidates, pages_by_index, scale))
+            if not triggers:
+                break
+            all_triggers.extend(triggers)
+            if not crops:
+                if not candidates:
+                    skip_reason = RerecognitionSkipReason.NO_TARGET_CELLS
+                elif any(ref.page_index in pages_by_index for ref in candidates):
+                    skip_reason = RerecognitionSkipReason.NO_USABLE_BBOX
+                else:
+                    skip_reason = RerecognitionSkipReason.MISSING_PRESERVED_PAGE
                 break
 
             any_invoked = False
-            for ref, _page, crop in croppable:
-                user_prompt = "\n".join(
-                    [
-                        f"DocumentKey: {question.document_key}",
-                        f"TableID: {ref.table_id}",
-                        f"Row: {ref.cell.row}",
-                        f"Col: {ref.cell.col}",
-                        f"RowLabel: {ref.row_label}",
-                        f"ColHeader: {ref.col_header}",
-                        f"PreviousText: {ref.cell.text if ref.cell.text is not None else 'null'}",
-                        f"CropScale: {scale}x",
-                    ]
-                )
-                try:
-                    response = self._gateway.invoke(
-                        model_role=ModelRole.VISION_VERIFY,
-                        system_prompt=self._system_prompt,
-                        user_prompt=user_prompt,
-                        images=[crop],
-                        stage=LOCAL_RERECOGNITION_STAGE,
-                        document_key=question.document_key,
-                        question_id=question.id,
-                    )
-                except (ComplianceError, BudgetExceededError):
-                    raise
-                except Exception:
+            for ref, crop in crops:
+                reading = self._read_cell(question, ref, crop, scale)
+                if reading is None:
                     continue
-
                 any_invoked = True
-                new_text, still_uncertain = _parse_vision_cell_response(response.content)
+                new_text, still_uncertain = reading
+                if subtotal_trial:
+                    if new_text is None or still_uncertain:
+                        continue
+                    if new_text == ref.cell.text:
+                        confirmed.add(ref.key)
                 if new_text is not None or still_uncertain != ref.cell.uncertain:
                     working_artifacts = _update_cell_in_artifacts(
                         working_artifacts,
@@ -661,50 +691,35 @@ class LocalRerecognizer:
                     )
 
             if not any_invoked:
+                skip_reason = RerecognitionSkipReason.VISION_VERIFY_ERROR
                 break
 
             attempts_done += 1
-            current_result = re_solve(working_artifacts)
+            accepted_pages: list[PageArtifact] = []
+            for artifact in working_artifacts:
+                tables = []
+                for table in artifact.tables:
+                    review = reviews.get((artifact.page_index, table.table_id))
+                    tables.append(review.consider(table) if review is not None else table)
+                accepted_pages.append(artifact.model_copy(update={"tables": tables}))
+            if subtotal_trial and accepted_pages == last_solved_pages:
+                continue
+            current_result = re_solve(accepted_pages)
+            last_solved_pages = accepted_pages
             if current_result.status == "ok" and current_result.answer is not None:
                 best_result = current_result
             elif initial_result.status != "ok" and best_result.status != "ok":
                 best_result = current_result
-
-            current_located = self._locator.locate(question, working_artifacts)
-            current_targets = _select_target_cells(question, current_located)
-            current_triggers = _detect_triggers(
-                question, current_located, current_targets, current_result
-            )
-            for trig in current_triggers:
-                if trig not in all_triggers:
-                    all_triggers.append(trig)
-
-            croppable_still_uncertain = any(
-                (ref.cell.uncertain or ref.cell.text is None)
-                and _has_croppable_box(ref, pages_by_index, self._margin_px)
-                for ref in _select_candidate_cells(
-                    current_targets,
-                    current_triggers or (RerecognitionTrigger.UNCERTAIN_CELL,),
-                    max_cells=self._max_cells_per_round,
-                )
-            )
-            if (
-                current_result.status == "ok"
-                and not current_triggers
-                and not croppable_still_uncertain
-            ):
-                break
+            located = self._locator.locate(question, accepted_pages)
 
         corrected = (
             best_result.status == "ok"
             and best_result.answer is not None
             and (initial_result.status != "ok" or best_result.answer != initial_result.answer)
         )
-        skip_reason = (
-            RerecognitionSkipReason.VISION_VERIFY_ERROR if attempts_done == 0 else None
-        )
         return best_result.model_copy(
             update={
+                "subtotal_checks": outcomes(),
                 "local_rerecognition_attempts": attempts_done,
                 "local_rerecognition_triggers": tuple(dict.fromkeys(all_triggers)),
                 "local_rerecognition_corrected": corrected,
