@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
 import threading
 import time
 from pathlib import Path
@@ -462,6 +464,7 @@ def test_pipeline_resumes_from_hard_crash_checkpoints_with_truncated_line(tmp_pa
     # Simulate sudden SIGKILL mid-write on checkpoints.jsonl without results.json
     with store.checkpoints_path.open("ab") as fh:
         fh.write('{"question_id":"002","answer":"测'.encode()[:-1])
+    store.ledger_path.write_bytes('{"error":"测'.encode()[:-1])
 
     transport = FakeModelTransport(
         role_responses={ModelRole.VISION_EXTRACT: _stage1_json()},
@@ -472,6 +475,7 @@ def test_pipeline_resumes_from_hard_crash_checkpoints_with_truncated_line(tmp_pa
     assert summary.status == RunStatus.COMPLETED
     assert summary.skipped_count == 1
     assert summary.succeeded_count == 3
+    assert len(store.load_ledger_entries()) == transport.count_calls()
     # Recover the appended rows from the journal alone after the truncated record.
     store.results_path.unlink()
     results = store.load_results()
@@ -513,6 +517,45 @@ def test_resume_counts_interrupted_request_against_call_limit(tmp_path: Path) ->
     assert resumed.count_calls() == 1
     assert finished.status == RunStatus.COMPLETED
     assert finished.calls_used == 3
+
+
+def _exit_during_answer(cfg: AppConfig) -> None:
+    def terminate(request: TransportRequest) -> TransportResponse:
+        if request.question_id:
+            os._exit(42)
+        return TransportResponse(content=_stage1_json())
+
+    run_pipeline(cfg, FakeModelTransport(handler=terminate), run_id="hard-exit")
+
+
+def test_dispatched_call_survives_process_exit(tmp_path: Path) -> None:
+    _, cfg, _ = _build_resilience_dataset(tmp_path, num_questions=1)
+    cfg = cfg.model_copy(update={"max_concurrency": 1, "max_calls": 2})
+    child = multiprocessing.get_context("spawn").Process(target=_exit_during_answer, args=(cfg,))
+    child.start()
+    child.join(10)
+    try:
+        assert child.exitcode == 42
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join()
+    resumed = FakeModelTransport(question_responses={"001": "21"})
+    halted = run_pipeline(cfg, resumed, run_id="hard-exit", resume=True)
+    assert resumed.count_calls() == 0
+    assert halted.status == RunStatus.BUDGET_EXCEEDED
+    assert halted.calls_used == 2
+
+
+def test_legacy_partial_ledger_with_entries_after_snapshot(tmp_path: Path) -> None:
+    store = RunStore(tmp_path)
+    meta = {"calls_used": 4, "cost_cny_used": 4.0, "updated_at": "2026-01-01T12:00:00+00:00"}
+    store.save_meta(meta)
+    with store.ledger_path.open("w") as fh:
+        for hour in (8, 9, 10, 13):
+            entry = {"timestamp": f"2026-01-01T{hour:02}:00:00+00:00", "estimated_cost_cny": 1.0}
+            fh.write(json.dumps(entry) + "\n")
+    assert store.load_prior_usage(meta) == (5, 5.0)
 
 
 @pytest.mark.parametrize("ledger_state", ["intact", "missing", "partial"])
@@ -596,6 +639,11 @@ def test_resume_subset_drops_stale_answers_outside_selection(tmp_path: Path) -> 
     assert resumed.submission_result is not None
     assert resumed.submission_result.missing_ids == ["002"]
     assert set(RunStore(resumed.run_dir).load_results()) == {"001", "003"}
+    report = json.loads(RunStore(resumed.run_dir).health_report_json_path.read_text())
+    assert (report["completed_count"], report["total_questions"]) == (2, 3)
+    assert report["pending_question_ids"] == ["002"]
+    finished = run_pipeline(cfg, transport, run_id="subset", resume=True)
+    assert finished.succeeded_count == 3
 
 
 def test_pipeline_resume_retries_failed_questions_while_skipping_succeeded(

@@ -330,7 +330,7 @@ class _RoleUsageAccumulator:
 
 
 def _aggregate_token_usage(
-    ledger_entries: list[dict[str, Any]], meta: Mapping[str, Any]
+    ledger_entries: list[dict[str, Any]], usage: RunUsage
 ) -> TokenUsageSummary:
     role_acc: dict[str, _RoleUsageAccumulator] = {
         role.value: _RoleUsageAccumulator.create() for role in ModelRole
@@ -393,7 +393,6 @@ def _aggregate_token_usage(
         for role_name, data in role_acc.items()
     }
 
-    usage = RunUsage.from_ledger(meta, ledger_entries)
     return TokenUsageSummary(
         total_calls=usage.calls_used,
         unlogged_calls=usage.unlogged_calls,
@@ -614,7 +613,7 @@ def build_health_report(store: RunStore) -> HealthReport:
             trigger_rate=_safe_rate(sampled_count, graded_count),
             self_consistency_rate=_safe_rate(consensus_count, sampled_count),
         ),
-        token_usage=_aggregate_token_usage(ledger_entries, meta),
+        token_usage=_aggregate_token_usage(ledger_entries, store.load_usage(meta, ledger_entries)),
     )
 
 

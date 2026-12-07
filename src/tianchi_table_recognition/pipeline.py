@@ -306,16 +306,12 @@ def _finalize_run_state(
     solver_path_counts: dict[str, int] = {}
     fallback_no_python_ids: list[str] = []
     vision_verified_count = 0
-    evaluated_results: list[QuestionResult] = []
-    for qid in ordered_ids:
-        res = results_by_id.get(qid)
-        if res is None:
-            continue
-        evaluated_results.append(res)
+    evaluated_results = list(results_by_id.values())
+    for res in evaluated_results:
         if res.solver_path:
             solver_path_counts[res.solver_path] = solver_path_counts.get(res.solver_path, 0) + 1
         if res.fallback_no_python:
-            fallback_no_python_ids.append(qid)
+            fallback_no_python_ids.append(res.question_id)
         if res.vision_verified:
             vision_verified_count += 1
 
@@ -334,9 +330,11 @@ def _finalize_run_state(
     run_meta["calls_used"] = gateway.calls_used
     run_meta["cost_cny_used"] = gateway.cost_cny_used
     run_meta["budget_exceeded_reason"] = budget_error.reason if budget_error else None
-    run_meta["completed_question_count"] = succeeded_count
-    run_meta["failed_question_count"] = failed_count
-    run_meta["pending_question_ids"] = pending_ids
+    run_meta["completed_question_count"] = sum(is_question_completed(r) for r in evaluated_results)
+    run_meta["failed_question_count"] = sum(r.status == "failed" for r in evaluated_results)
+    run_meta["pending_question_ids"] = [
+        qid for qid in run_meta["pending_question_ids"] if qid not in results_by_id
+    ]
     store.save_meta(run_meta)
     report_paths = write_health_reports(store)
     return _FinalizedRunState(
@@ -377,7 +375,7 @@ def run_pipeline(
         if selected_ids is None and existing_meta and existing_meta.get("selected_ids"):
             selected_ids = list(existing_meta["selected_ids"])
         results_by_id = store.load_results()
-        prior_usage = RunUsage.from_ledger(existing_meta or {}, store.load_ledger_entries())
+        prior_usage = store.load_usage(existing_meta or {}, store.load_ledger_entries())
 
     loaded = load_dataset(
         config.questions_path,
@@ -419,6 +417,13 @@ def run_pipeline(
         ]
         skipped_count = len(loaded.questions) - len(pending_questions)
 
+    # --ids limits this invocation. Keep the Run's full scope for reports and later resumes.
+    run_selection = None
+    if selected_ids and (existing_meta is None or existing_meta.get("selected_ids")):
+        previous_selection = (existing_meta or {}).get("selected_ids") or []
+        known_ids = set(selected_ids).union(previous_selection, results_by_id, invalidated)
+        run_selection = sorted(known_ids & loaded.all_question_ids)
+    run_scope = loaded.all_question_ids if run_selection is None else set(run_selection)
     run_meta: dict[str, Any] = {
         "run_id": active_run_id,
         "created_at": (
@@ -429,8 +434,11 @@ def run_pipeline(
         "updated_at": datetime.now(UTC).isoformat(),
         "status": RunStatus.RUNNING.value,
         "stage": stage.value,
-        "selected_ids": list(selected_ids) if selected_ids else None,
-        "question_count": len(loaded.questions),
+        "selected_ids": run_selection,
+        "question_count": len(run_scope),
+        "pending_question_ids": sorted(run_scope - results_by_id.keys()),
+        "completed_question_count": sum(is_question_completed(r) for r in results_by_id.values()),
+        "failed_question_count": sum(r.status == "failed" for r in results_by_id.values()),
         "resumed_skipped_count": skipped_count,
         "invalidated_checkpoints": invalidated,
         "calls_used": prior_usage.calls_used,
@@ -603,9 +611,6 @@ def run_pipeline(
         run_meta["updated_at"] = datetime.now(UTC).isoformat()
         run_meta["calls_used"] = gateway.calls_used
         run_meta["cost_cny_used"] = gateway.cost_cny_used
-        run_meta["completed_question_count"] = 0
-        run_meta["failed_question_count"] = 0
-        run_meta["pending_question_ids"] = [q.id for q in loaded.questions]
         store.save_meta(run_meta)
         report_paths = write_health_reports(store)
         return _build_summary(

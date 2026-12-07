@@ -67,6 +67,7 @@ class LoadedDataset(BaseModel):
     documents: dict[str, SourceDocumentRef]
     warnings: list[NormalizationWarning]
     input_fingerprints: dict[str, str]
+    all_question_ids: set[str]
 
 
 def _cell_str(value: object) -> str:
@@ -291,6 +292,7 @@ def load_dataset(
             documents=documents,
             warnings=warnings,
             input_fingerprints=input_fingerprints,
+            all_question_ids=seen_ids,
         )
     finally:
         wb.close()
